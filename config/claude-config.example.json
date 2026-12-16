@@ -1,44 +1,49 @@
 {
-    "models": [
+  "configVersion": 2,
+  "accounts": [
+    {
+      "name": "智谱pro",
+      "configFile": "settings-account-zhipu-pro.json",
+      "usageCount": 0,
+      "models": [
         {
-            "id": "glm-5.1",
-            "name": "GLM-5.1",
-            "configFile": "settings-glm-5.1.json",
-            "contextWindow": "200K",
-            "usageCount": 0
+          "id": "glm-5.3[1m]",
+          "name": "glm-5.3[1m]",
+          "contextWindow": "1M",
+          "usageCount": 0
         },
         {
-            "id": "glm5",
-            "name": "GLM-5",
-            "configFile": "settings-glm.json",
-            "contextWindow": "200K",
-            "usageCount": 0
-        },
-        {
-            "id": "glm-5-turbo",
-            "name": "GLM-5-turbo",
-            "configFile": "settings-glm-5-turbo.json",
-            "contextWindow": "200K",
-            "usageCount": 0
-        },
-        {
-            "id": "glm-5v-turbo",
-            "name": "GLM-5v-turbo",
-            "configFile": "settings-glm-5v-turbo.json",
-            "contextWindow": "200K",
-            "usageCount": 0
+          "id": "glm-5.4[1m]",
+          "name": "glm-5.4[1m]",
+          "contextWindow": "500K",
+          "effort": "max",
+          "fallbackModel": "glm-5.3-flash[1m]",
+          "subagentModel": "glm-5.3-flash[1m]!",
+          "usageCount": 0
         }
-    ],
-    "defaultModel": "glm-5.1",
-    "defaultPermission": "yes",
-    "projects": [
-        {
-            "path": "C:\\Users\\YourName\\projects\\my-project",
-            "usageCount": 0
-        },
-        {
-            "path": "C:\\Users\\YourName\\projects\\another-project",
-            "usageCount": 0
-        }
-    ]
+      ]
+    }
+  ],
+  "defaultAccount": "智谱pro",
+  "defaultModel": "glm-5.3[1m]",
+  "defaultPermission": "yes",
+  "projects": [
+    {
+      "path": "C:\\Users\\YourName\\projects\\my-project",
+      "usageCount": 0
+    },
+    {
+      "path": "C:\\Users\\YourName\\projects\\another-project",
+      "usageCount": 0
+    }
+  ],
+  "lastLaunch": {
+    "accountName": "智谱pro",
+    "modelId": "glm-5.3[1m]",
+    "modelName": "glm-5.3[1m]",
+    "configFile": "settings-account-zhipu-pro.json",
+    "projectPath": "C:\\Users\\YourName\\projects\\my-project",
+    "permissionMode": "bypassPermissions",
+    "timestamp": "2026-12-16 12:00:00"
+  }
 }

@@ -1,0 +1,113 @@
+{
+  "autoUpdatesChannel": "latest",
+  "skipDangerousModePermissionPrompt": true,
+  "enabledPlugins": {
+    "example-skills@anthropic-agent-skills": true,
+    "document-skills@anthropic-agent-skills": true
+  },
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf /)",
+      "Bash(dd if=*)",
+      "Bash(> /dev/sda*)",
+      "Bash(mkfs *)"
+    ],
+    "allow": [
+      "Bash(ls *)",
+      "Bash(ls)",
+      "Bash(cat *)",
+      "Bash(grep *)",
+      "Bash(find *)",
+      "Bash(mkdir *)",
+      "Bash(cp *)",
+      "Bash(mv *)",
+      "Bash(rm *)",
+      "Bash(touch *)",
+      "Bash(echo *)",
+      "Bash(pwd)",
+      "Bash(which *)",
+      "Bash(git status)",
+      "Bash(git status *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git pull)",
+      "Bash(git push)",
+      "Bash(git branch *)",
+      "Bash(git checkout *)",
+      "Bash(git log *)",
+      "Bash(git diff *)",
+      "Bash(git remote *)",
+      "Bash(mvn *)",
+      "Bash(npm *)",
+      "Bash(node *)",
+      "Bash(curl *)",
+      "Bash(head *)",
+      "Bash(tail *)",
+      "Bash(wc *)",
+      "Bash(sort *)",
+      "Bash(uniq *)",
+      "Bash(sed *)",
+      "Bash(awk *)",
+      "Bash(xargs *)",
+      "Bash(chmod *)",
+      "Bash(java -version)",
+      "Bash(java *)",
+      "Bash(* --help)",
+      "Bash(* --version)",
+      "Bash(* -h)",
+      "Bash(* -v)"
+    ]
+  },
+  "statusLine": {
+    "command": "ccstatusline",
+    "type": "command",
+    "refreshInterval": 10
+  },
+  "language": "中文",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Agent|TeamCreate|TaskCreate|TaskUpdate",
+        "hooks": [
+          {
+            "command": "ccstatusline",
+            "type": "command",
+            "async": true,
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    "ENABLE_TOOL_SEARCH": "false",
+    "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash[1m]",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_API_KEY_HERE",
+    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+    "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
+    "API_TIMEOUT_MS": "3000000",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"
+  },
+  "autoDreamEnabled": true,
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [
+      {
+        "model": "glm-5.3[1m]",
+        "label": "glm-5.3[1m]",
+        "description": "1M 上下文"
+      },
+      {
+        "model": "glm-5.4[1m]",
+        "label": "glm-5.4[1m]",
+        "description": "500K 上下文 · effort max"
+      }
+    ]
+  },
+  "model": "glm-5.3[1m]"
+}
+

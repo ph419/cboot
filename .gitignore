@@ -6,3 +6,8 @@ package-lock.json
 *.log
 CLAUDE.md
 *.bak
+# 临时草稿/测试目录（.tmp-edit/real-target 内含真实密钥副本，严禁入库）
+.tmp-edit/
+.tmp-test/
+# OpenWolf 本地状态
+.wolf/

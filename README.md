@@ -1,22 +1,24 @@
 # cboot
 
-[![Version](https://img.shields.io/badge/version-1.0.12-blue)](https://github.com/ph419/cboot) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue)](https://github.com/ph419/cboot) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-一个 PowerShell 版 Claude Code 交互式启动器，支持多模型切换、项目管理、权限控制和智能排序。
+一个 PowerShell 版 Claude Code 交互式启动器，支持多账号管理、账号内多模型切换、项目管理、权限控制和智能排序。
 
 ## 功能特性
 
 - **交互式菜单** — 方向键导航，回车选择，ESC 返回
-- **多模型支持** — 配置多个 AI 模型，按使用频率智能排序
-- **模型管理** — 运行时添加/移除模型，自动生成 settings 配置文件
+- **多账号支持** — 账号（凭据 + 账号级 settings 文件）为一级管理单位，一个账号下配置多个模型
+- **多模型支持** — 账号内多模型切换，账号/模型/项目三级按使用频率智能排序
+- **账号/模型管理** — 运行时添加/移除账号与模型，自动生成账号级 settings（含 `modelPicker` 会话内 `/model` 选择器）
+- **旧配置自动迁移** — 检测旧版扁平 `models[]` 配置时按凭据自动归组迁移为账号结构，迁移前自动备份
 - **项目管理** — 添加/移除项目目录，自动清理无效路径
 - **权限六模式** — `--permission-mode` 六种取值任选：default / acceptEdits / plan / auto / bypassPermissions / dontAsk
-- **会话续接** — 主菜单「继续上次会话」一键以 `-c` 续接上次启动（目录 + 套餐 + 续接组合）
-- **CLI 参数直启** — `-Model/-Project/-Permission` 跳过菜单直接启动
+- **会话续接** — 主菜单「继续上次会话」一键以 `-c` 续接上次启动（账号 + 目录 + 套餐组合）
+- **CLI 参数直启** — `-Account/-Model/-Project/-Permission` 跳过菜单直接启动
 - **环境体检** — claude 版本比较、settings 废弃键扫描、登录状态检测
-- **使用统计** — 记录模型和项目的使用频率，常用项自动排到前面
+- **使用统计** — 记录账号、模型和项目的使用频率，常用项自动排到前面
 - **配置修复** — 自动检测配置缺失并提供逐项修复或重新初始化
-- **单元测试** — Pester 5 测试套件 + GitHub Actions 双守卫（BOM / PS 5.1 解析）
+- **单元测试** — Pester 测试套件（84 用例，pwsh + Windows PowerShell 5.1 双运行时）+ GitHub Actions 守卫（BOM / 双运行时 AST 解析 / 双运行时测试）
 
 ## 快速开始
 
@@ -42,7 +44,7 @@ cd cboot
 # 或双击 cboot.cmd 直接启动（自动绕过执行策略）
 ```
 
-首次运行时，cboot 会检测配置是否缺失，并引导你完成初始化或逐项修复。
+首次运行时，cboot 会引导你完成初始化（账号信息与 API 参数 → 首个模型 → 默认权限 → 项目目录 → 确认保存）。
 
 启动后进入交互式菜单：
 
@@ -53,9 +55,11 @@ cd cboot
 
   使用 Claude
   继续上次会话
+  添加账号
   添加模型
   修改配置
   移除模型
+  移除账号
   添加项目目录
   环境体检
   移除项目目录
@@ -64,19 +68,21 @@ cd cboot
 使用方向键导航，回车选择，ESC取消，H获取帮助
 ```
 
-操作流程：选择模型 → 选择项目目录 → 选择权限 → 启动 Claude Code
+操作流程：选择账号 → 选择模型 → 选择项目目录 → 选择权限 → 启动 Claude Code
 
 ### 使用示例
 
 首次运行时，cboot 会引导你完成初始化配置：
 
-**步骤 1/6 ~ 5/6 — 配置模型信息、API 参数、上下文窗口、权限和项目目录**
+**初始化配置流程（账号信息 → 首个模型 → 权限 → 项目目录）**
 
 ![初始化配置流程](docs/1.png)
 
-**步骤 6/6 — 确认配置并生成文件**
+**确认配置并生成文件**
 
 ![配置确认](docs/2.png)
+
+> 注：截图为旧版向导界面，新版本步骤已精简（账号 + 首个模型，其余字段取默认值，可随后在「修改配置」中调整）。
 
 
 
@@ -90,17 +96,33 @@ cd cboot
 
 ```json
 {
-    "models": [
+    "configVersion": 2,
+    "accounts": [
         {
-            "id": "glm-5.2[1m]",
-            "name": "glm-5.2[1m]",
-            "configFile": "settings-glm-5.2[1m].json",
-            "contextWindow": "1M",
-            "effort": "max",
-            "usageCount": 0
+            "name": "智谱pro",
+            "configFile": "settings-account-zhipu-pro.json",
+            "usageCount": 0,
+            "models": [
+                {
+                    "id": "glm-5.3[1m]",
+                    "name": "glm-5.3[1m]",
+                    "contextWindow": "1M",
+                    "usageCount": 0
+                },
+                {
+                    "id": "glm-5.4[1m]",
+                    "name": "glm-5.4[1m]",
+                    "contextWindow": "500K",
+                    "effort": "max",
+                    "fallbackModel": "glm-5.3-flash[1m]",
+                    "subagentModel": "glm-5.3-flash[1m]!",
+                    "usageCount": 0
+                }
+            ]
         }
     ],
-    "defaultModel": "glm-5.2[1m]",
+    "defaultAccount": "智谱pro",
+    "defaultModel": "glm-5.3[1m]",
     "defaultPermission": "yes",
     "projects": [
         {
@@ -109,55 +131,60 @@ cd cboot
         }
     ],
     "lastLaunch": {
-        "configFile": "settings-glm-5.2[1m].json",
-        "modelId": "glm-5.2[1m]",
-        "modelName": "glm-5.2[1m]",
-            "projectPath": "C:\\Users\\YourName\\projects\\my-project",
+        "accountName": "智谱pro",
+        "modelId": "glm-5.3[1m]",
+        "modelName": "glm-5.3[1m]",
+        "configFile": "settings-account-zhipu-pro.json",
+        "projectPath": "C:\\Users\\YourName\\projects\\my-project",
         "permissionMode": "bypassPermissions",
-        "timestamp": "2026-10-28 12:00:00"
+        "timestamp": "2026-12-16 12:00:00"
     }
 }
 ```
 
 | 字段 | 说明 |
 |------|------|
-| `models` | 可用模型列表，每个模型需要 `id`、`name`、`configFile` |
-| `models[].contextWindow` | 上下文窗口（`200K`/`500K`/`1M`），编辑菜单「上下文窗口」联动 settings env |
-| `models[].effort` | 可选。启动时透传 `--effort`（如 `high`/`max`） |
-| `models[].fallbackModel` | 可选。启动时透传 `--fallback-model`，组成回退链 |
-| `defaultModel` | 默认选中的模型 id |
+| `configVersion` | 配置结构版本（账号结构为 `2`，自动迁移后写入） |
+| `accounts` | 账号列表；每个账号需要唯一 `name`（大小写不敏感）、`configFile`、非空 `models` |
+| `accounts[].configFile` | 账号级 settings 文件名（凭据与公共配置所在；token 不写入本配置文件） |
+| `accounts[].models[].id` | 模型选择 ID（账号内唯一） |
+| `accounts[].models[].model` | 可选。实际请求的模型名，缺省同 `id`（兼容旧 ID/同实际模型多档位） |
+| `accounts[].models[].aliases` | 可选。旧 ID 别名列表（迁移 max 后缀归一时自动写入，CLI 直启兼容） |
+| `accounts[].models[].contextWindow` | 上下文窗口（`200K`/`500K`/`1M`），启动时生成对应窗口 env |
+| `accounts[].models[].effort` | 可选。启动时透传 `--effort`（如 `high`/`max`） |
+| `accounts[].models[].fallbackModel` | 可选。逗号分隔多个；启动时透传 `--fallback-model` 并写入 effective settings |
+| `accounts[].models[].subagentModel` | 可选。子代理模型（尾加 `!` 严格生效 → `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1`） |
+| `accounts[].models[].haikuModel` | 可选。该模型的 Haiku 槽覆盖，缺省用账号 settings 的 `ANTHROPIC_DEFAULT_HAIKU_MODEL` |
+| `accounts[].models[].envOverrides` | 可选。模型级 env 差异（迁移保留，如 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`；值为 `null` 表示移除该键） |
+| `accounts[].models[].behavesAs` | 可选。`modelPicker` 行为映射；默认不写（避免改变 thinking 模式） |
+| `defaultAccount` / `defaultModel` | 默认账号与默认模型（`defaultModel` 必须属于 `defaultAccount`） |
 | `defaultPermission` | 默认权限模式（`yes`/`no` 存储，向后兼容映射为菜单默认选中项：`yes`→`bypassPermissions`、`no`→`default`） |
 | `projects` | 项目目录列表 |
-| `lastLaunch` | 可选。上次启动参数快照，主菜单据此显示「继续上次会话」；配置文件或项目目录失效时自动清除 |
+| `lastLaunch` | 可选。上次启动参数快照（含 `accountName`），主菜单据此显示「继续上次会话」；账号/模型/配置文件/项目目录失效时自动清除 |
 
-### settings-*.json
+### settings-account-*.json（账号级 settings）
 
-每个模型对应一个 Claude Code settings 文件，核心字段：
+每个账号对应一个完整的 Claude Code settings 文件，包含凭据（`ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL`）、账号级 env（如 `ANTHROPIC_DEFAULT_HAIKU_MODEL`）、`modelPicker` 与公共配置（permissions / hooks / statusLine 等）。完整示例见 [`config/settings/settings-account-zhipu-pro.example.json`](config/settings/settings-account-zhipu-pro.example.json)。
 
-```json
-{
-    "env": {
-        "ANTHROPIC_AUTH_TOKEN": "YOUR_API_KEY_HERE",
-        "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
-        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-5.3-flash[1m]",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-5.2[1m]",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": "glm-5.2[1m]"
-    }
-}
-```
+关键约定：
 
-| 字段 | 说明 |
+- **凭据只存放在账号 settings 文件**——`claude-config.json`、其备份与日志中均不含 token
+- **按模型动态注入的 env 不落入账号 settings**：`ANTHROPIC_DEFAULT_OPUS/SONNET/FABLE_MODEL`、`CLAUDE_PROFILE`、`CLAUDE_CODE_SUBAGENT_MODEL(_FORCE)`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`、`CLAUDE_CODE_DISABLE_1M_CONTEXT` 由 cboot 在启动时按所选模型生成 effective settings 临时文件（`%TEMP%\cboot\settings-*.json`，claude 退出后自动删除）
+- **`modelPicker` 由 cboot 整份托管**：`replaceBuiltInOptions: true` + 账号全部模型（按实际模型 id 去重；label 为模型名，description 为「上下文窗口 · effort」）。会话内 `/model` 即可切换同账号下的模型；手工修改该字段会在下次启动/同步时被覆盖
+- **顶层 `model`** 为账号默认模型（账号首个模型；默认账号与 `defaultModel` 保持一致）
+
+#### 模型槽位与窗口 env 语义
+
+| env | 说明 |
 |------|------|
-| `ANTHROPIC_AUTH_TOKEN` | API 密钥（必须替换） |
-| `ANTHROPIC_BASE_URL` | API 地址 |
-| `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` | 主模型映射，模型名加 `[1m]` 后缀（如 `glm-5.2[1m]`）开启 GLM 1M 上下文 |
-| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | **Haiku 槽跑后台任务**（标题生成、状态摘要等），不跟随主模型世代；建议 flash 级模型（模板统一 `glm-5.3-flash[1m]`），这些调用同样消耗套餐额度 |
-| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自动压缩触发阈值（上下文多满时压缩）。cboot 语义：窗口选 `1M` 或 `500K` 时设为对应大小；显式选 `200K` 时改写 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 并移除本字段 |
-| `CLAUDE_PROFILE` | 套餐标记，statusline custom-command widget 读取用于区分多套餐 |
-| `CLAUDE_CODE_SUBAGENT_MODEL` | 可选。子代理与 agent-team 成员的默认模型（加 `!` 后缀时 cboot 同时写入 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` 严格生效，要求 Claude Code ≥2.1.257） |
-| `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` | 可选。设为 `1` 防止 Claude Code ≥2.1.312 在 refusal 时静默切换到官方模型（网关用户建议开启，模板已内置） |
-| `ENABLE_TOOL_SEARCH` | 工具搜索开关。官方取值 `true`/`false`/`auto`/`auto:N`；关闭必须写 `"false"`（写 `"0"` 在部分版本等效关闭但非文档化取值） |
+| `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` | 凭据（账号 settings 内） |
+| `ANTHROPIC_DEFAULT_OPUS/SONNET/FABLE_MODEL` | 启动时统一置为所选模型的实际模型名 |
+| `ANTHROPIC_DEFAULT_HAIKU_MODEL` | **Haiku 槽跑后台任务**（标题生成、状态摘要等），账号级配置，建议 flash 级模型；模型条目可用 `haikuModel` 覆盖 |
+| `CLAUDE_PROFILE` | 套餐标记 `账号名/模型名`，statusline custom-command widget 读取用于区分多套餐 |
+| `CLAUDE_CODE_SUBAGENT_MODEL(_FORCE)` | 子代理模型（来自模型条目 `subagentModel`，`!` 后缀 → `_FORCE=1` 严格生效，要求 Claude Code ≥2.1.257） |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` / `CLAUDE_CODE_DISABLE_1M_CONTEXT` | 窗口语义：显式 `200K` → 写 `DISABLE_1M_CONTEXT=1` 并移除压缩阈值；其余窗口写 `AUTO_COMPACT_WINDOW=<size>`。若账号/模型差异中存在 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`（本地网关迁移保留），启动时自动与所选窗口同步 |
+| `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` | 模板内置 `1`，防止 Claude Code ≥2.1.312 在 refusal 时静默切换到官方模型 |
+| `ENABLE_TOOL_SEARCH` | 模板内置 `"false"`（官方文档化取值；`"0"` 非文档化取值） |
 
 #### GLM 1M 上下文与 effort 切换
 
@@ -199,25 +226,35 @@ GLM-5.2 支持通过模型名后缀开启 1M 上下文窗口，并可在会话�
 
 ## 会话续接
 
-官方文档明确 `--resume`/`--continue` 不还原原始启动的 `--settings` 等参数——「目录 + 套餐 + 续接」组合启动是 cboot 的必要封装。每次启动成功后，cboot 会把本次参数（configFile/modelId/modelName/projectPath/permissionMode/timestamp）写入 `claude-config.json` 的 `lastLaunch` 字段，主菜单随之显示「继续上次会话」：
+官方文档明确 `--resume`/`--continue` 不还原原始启动的 `--settings` 等参数——「账号 + 目录 + 套餐 + 续接」组合启动是 cboot 的必要封装。每次启动成功后，cboot 会把本次参数（accountName/modelId/modelName/configFile/projectPath/permissionMode/timestamp）写入 `claude-config.json` 的 `lastLaunch` 字段，主菜单随之显示「继续上次会话」：
 
-- 选择后以 `claude --settings <file> --permission-mode <mode> -c` 直接续接，模型与项目的使用计数同步 +1
-- 存储的配置文件或项目目录失效时，自动清除该字段并在菜单底部提示
+- 选择后按 `accountName + modelId` 重新解析账号与模型，以 `claude --settings <有效配置> --model <实际模型> --permission-mode <mode> -c` 续接，账号/模型/项目使用计数同步 +1
+- 引用的账号/模型/settings 文件或项目目录失效时，自动清除该字段并在菜单底部提示
 
 ## CLI 参数直启
 
 ```powershell
-# 指定模型与项目直启（跳过菜单）
-.\cboot.ps1 -Model "glm-5.2[1m]" -Project "D:\my-project"
+# 指定账号 + 模型 + 项目直启（跳过菜单）
+.\cboot.ps1 -Account "智谱pro" -Model "glm-5.4[1m]" -Project "D:\my-project"
 
-# 只指定模型（项目取使用次数最高的有效目录），权限取 defaultPermission 映射
-.\cboot.ps1 -Model "glm-5.2[1m]"
+# 只指定模型（项目取使用次数最高的有效目录；模型跨账号重名时优先 defaultAccount）
+.\cboot.ps1 -Model "glm-5.3[1m]"
+
+# 兼容旧版 max 后缀 ID（迁移后记入 aliases，仍可直接使用）
+.\cboot.ps1 -Model "glm-5.3[1m]max"
 
 # 指定权限模式（六取值之一；非法值报错并回退主菜单）
-.\cboot.ps1 -Model "glm-5.2[1m]" -Project "D:\my-project" -Permission plan
+.\cboot.ps1 -Account "智谱pro" -Project "D:\my-project" -Permission plan
 ```
 
-双击 `cboot.cmd` 的参数同样透传（`cboot.cmd` 内部 `%*` → `cboot.ps1 $args` → `--permission-mode`/claude 参数逐级拼接），含空格的路径记得加引号。
+解析规则（`Resolve-LaunchTarget`）：
+
+- `-Account` 按账号名称匹配（去空白、不区分大小写）；未提供时使用 `defaultAccount`
+- `-Model` 在目标账号内按 `id > aliases > 实际模型名（model 字段）> 显示名称` 匹配；未提供 `-Account` 时跨账号搜索——唯一命中直接使用，跨账号重名优先 `defaultAccount`，仍歧义则报错提示加 `-Account`
+- 未提供 `-Model`：默认账号取 `defaultModel`，其他账号取首个模型
+- `-Project` 校验目录存在；未提供时取使用次数最高的有效项目目录
+
+双击 `cboot.cmd` 的参数同样透传（`cboot.cmd` 内部 `%*` → `cboot.ps1 $args` → claude 参数逐级拼接），含空格的路径记得加引号。
 
 ## settings env 与 shell 环境变量的优先级
 
@@ -240,7 +277,7 @@ GLM-5.2 支持通过模型名后缀开启 1M 上下文窗口，并可在会话�
 ## 运行测试
 
 ```powershell
-# 需要 Pester 5.x
+# 本地可用 Pester 5.x / 6.x（CI 钉版 6.2.0）
 Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force -SkipPublisherCheck
 $c = New-PesterConfiguration
 $c.Run.Path = 'tests'
@@ -256,14 +293,10 @@ cboot/
 ├── cboot.ps1                      # 主启动脚本
 ├── cboot.cmd                      # 批处理启动器（双击运行）
 ├── config/
-│   ├── claude-config.example.json # 启动器配置示例
-│   └── settings/                  # 模型配置示例
-│       ├── settings-glm-5.3[1m].example.json
-│       ├── settings-glm-5.2[1m].example.json
-│       ├── settings-glm-5.1.example.json
-│       ├── settings-glm.example.json
-│       ├── settings-glm-5-turbo.example.json
-│       └── settings-glm-5v-turbo.example.json
+│   ├── claude-config.example.json # 启动器配置示例（账号结构 v2）
+│   └── settings/
+│       ├── settings-account-zhipu-pro.example.json  # 账号级 settings 示例（含 modelPicker）
+│       └── settings-glm-*.example.json              # 旧版按模型 settings 模板（可作公共配置模板来源，可手动清理）
 ├── tests/                         # Pester 5 单元测试
 │   └── cboot.Tests.ps1
 ├── .github/workflows/ci.yml       # CI 双守卫 + Pester
@@ -275,6 +308,16 @@ cboot/
 ```
 
 ## Changelog
+
+### v1.1.0 (2026-12-16)
+
+- **账号化改造**：启动流程升级为 账号 → 模型 → 项目目录 → 权限 四级；`claude-config.json` 升级为 `accounts[]` 结构（`configVersion: 2`），每个账号一个 settings 文件（凭据 + `modelPicker`），账号内多模型按使用次数排序
+- **旧配置自动迁移**：按 `(BASE_URL, TOKEN)` 凭据归组成账号、max 后缀 ID 归一进 `aliases`、模型差异保留为 `envOverrides`/`haikuModel`/`subagentModel`/`fallbackModel`、`lastLaunch` 重映射；迁移前自动备份 `claude-config.json.bak-legacy-*`，备份/写入失败则放弃迁移且不覆盖原配置
+- **启动机制**：按所选模型生成 effective settings 临时文件（模型槽 env/窗口/子代理/`CLAUDE_PROFILE`、按模型 fallback 与 `modelPicker`），以 `claude --settings <临时文件> --model <实际模型> --permission-mode <mode>` 启动，退出后临时文件自动删除
+- **CLI 直启** 新增 `-Account`；`-Model` 按 id/aliases/实际模型名/显示名称解析，跨账号重名优先 `defaultAccount`，歧义报错提示 `-Account`
+- 「继续上次会话」按 `accountName + modelId` 校验；主菜单新增「添加账号」「移除账号」；ESC 逐级回退并回滚账号/模型/项目使用计数
+- **安全加固**：账号 settings 文件名保留名校验（禁止指向 `claude-config.json`/`settings.json` 等）、token 遮蔽展示、移除账号时确认无共享引用才删除 settings 文件、迁移备份失败即中止
+- Pester 测试 28 → 84 用例；CI 新增 Windows PowerShell 5.1 运行时 Pester leg（钉版 5.7.1）。详见 CHANGELOG.md
 
 ### v1.0.12 (2026-10-28)
 

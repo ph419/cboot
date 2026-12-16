@@ -62,3 +62,22 @@ jobs:
           $c.Run.Throw = $true
           $c.Output.Verbosity = 'Normal'
           Invoke-Pester -Configuration $c
+
+  test-ps51:
+    name: Pester unit tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Pester tests (PS 5.1 runtime)
+        shell: powershell
+        run: |
+          # 双运行时守卫：运行时级行为分歧（如 Test-Path null 的 PS7/PS5.1 分叉）只有 pwsh 半边会被上面的 pwsh job 验证。
+          # PS 5.1 用钉版 5.7.1（Pester 6 不保证 5.1 兼容），与 pwsh leg 跑同一套用例
+          Install-Module Pester -RequiredVersion 5.7.1 -Force -Scope CurrentUser -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 5.7.1
+          $c = New-PesterConfiguration
+          $c.Run.Path = 'tests'
+          $c.Run.Throw = $true
+          $c.Output.Verbosity = 'Normal'
+          Invoke-Pester -Configuration $c
+

@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.0] - 2026-12-16
+
+### Added
+
+- **账号化改造（`accounts[]` 结构 v2）** — 启动流程由「模型→项目→权限」升级为「账号→模型→项目→权限」四级；`claude-config.json` 新增 `configVersion`/`accounts[]`/`defaultAccount`，每个账号持有唯一 `name`、账号级 `configFile` 与账号内 `models[]`（id/name/model/aliases/contextWindow/effort/fallbackModel/subagentModel/haikuModel/envOverrides/behavesAs/usageCount）；主菜单新增「添加账号」「移除账号」，ESC 逐级回退并回滚账号/模型/项目使用计数
+- **旧版配置自动迁移（`Convert-LegacyConfig`）** — 检测无 `accounts` 且有 `models` 的旧配置时按 `(ANTHROPIC_BASE_URL 去尾斜杠, ANTHROPIC_AUTH_TOKEN)` 凭据归组成账号（缺凭据/不可读条目单独成组）；默认模型所在组排最前并命名 智谱 / 智谱 max / 本地 8095 / OpenCode（重名自动加后缀）；`xxx[1m]max` 类旧 ID 归一为真实模型名并把旧 ID 记入 `aliases`；同组模型 settings 差异保留为 `envOverrides`（null 表示移除）/`haikuModel`/`subagentModel`（含 `!` 严格标记）/`fallbackModel`；`lastLaunch` 按 modelId/configFile 重映射；迁移前备份 `claude-config.json.bak-legacy-<时间戳>`（重名冲突自动避让），备份或写入失败即中止迁移且不覆盖原配置
+- **账号级 settings + effective settings 启动机制** — 账号 settings 文件保留凭据、账号级 env（Haiku 槽）与公共配置，剥离按模型受管 env 并托管 `modelPicker`（`replaceBuiltInOptions: true`，按实际模型 id 去重，label + 「上下文窗口 · effort」description）；启动时 `Build-EffectiveSettings` 按所选模型注入 `ANTHROPIC_DEFAULT_OPUS/SONNET/FABLE_MODEL`、`CLAUDE_PROFILE = 账号名/模型名`、子代理模型（`!` → `_FORCE=1`）、窗口 env（200K → `DISABLE_1M_CONTEXT=1`，其余写 `AUTO_COMPACT_WINDOW`；`CLAUDE_CODE_MAX_CONTEXT_TOKENS` 存在时与窗口同步）、模型级 `envOverrides` 与顶层 `model`/`fallbackModel`/`modelPicker`，写入 `%TEMP%\cboot\settings-<guid>.json` 后以 `claude --settings <临时文件> --model <实际模型> --permission-mode <mode> [--effort] [--fallback-model <逗号链>] [-c]` 启动，`finally` 删除临时文件
+- **CLI 直启 `-Account`** — 新增 `-Account <账号名>`（去空白、不区分大小写）；`Resolve-LaunchTarget` 统一解析：`-Model` 在账号内按 `id > aliases > 实际模型名 > 显示名称` 匹配；未提供 `-Account` 时跨账号搜索，唯一命中直接使用、跨账号重名优先 `defaultAccount`、歧义报错提示 `-Account`；未提供 `-Model` 时默认账号取 `defaultModel`、其他账号取首个模型；旧用法 `-Model/-Project/-Permission` 完全兼容（迁移后旧 max 后缀 ID 经 `aliases` 继续可用）
+- **「继续上次会话」账号化** — `lastLaunch` 新增 `accountName`；续接前按 `accountName + modelId` 解析账号与模型，失效自动清除并提示；usage 计数含账号层
+- **配置校验增强（`Bootstrap`）** — 校验账号名称唯一性、模型 ID 账号内唯一性并支持逐项修复（重复名称/重复 ID 引导重命名，保留名与非法文件名拒绝）；「重新初始化」等错误菜单的 ESC 改为安全退出，不再误触销毁性选项；初始化向导取消时干净退出，不再落入「配置读取失败」错误页
+- **账号 settings 文件名保留名校验（`Test-ValidAccountConfigFileName`）** — 拒绝 `claude-config.json`、`settings.json`、`settings.local.json`、自定义配置路径同名、路径分隔符、`.`/`..` 与非 `.json` 名，防止明文 token 写入配置/全局文件
+- **账号级 settings 示例模板** — `config/settings/settings-account-zhipu-pro.example.json`（由 `New-AccountSettingsTemplate` 在隔离环境生成，与运行产物逐字段一致）；`config/claude-config.example.json` 改为账号结构
+
+### Changed
+
+- **直启失败回滚** — `Start-Claude` 晚期预检失败（账号 settings 缺失 / claude 不可用 / 切目录失败等）经 `$script:LaunchSucceeded` 上报，`Invoke-DirectLaunch` 回滚账号/模型/项目使用计数并保持未启动状态，由入口回退主菜单（不再「窗口闪退 + 虚增使用统计」）
+- **迁移备份顺序前移** — 旧配置备份（含冲突避让与失败中止）移至任何账号 settings 文件落盘之前，迁移中止不再留下含凭据的孤儿 `settings-account-*.json`
+- **凭据类 env 不入配置** — 迁移 envOverrides 差异过滤 `TOKEN|SECRET|PASSWORD|API_KEY|CUSTOM_HEADERS|BEARER|AUTHORIZATION` 键（如 `ANTHROPIC_API_KEY`），`claude-config.json` 及备份保证无任何密钥值；迁移回退路径的账号 configFile 增加保留名/占用校验
+- **临时文件自愈** — `%TEMP%\cboot` 下超过 24h 的残留临时 settings（进程被强杀时 `finally` 不执行）在下次生成前自动清扫
+- **`.gitignore` 兜底** — 排除 `.tmp-edit/`、`.tmp-test/`、`.wolf/`，防止 `git add .` 把真实密钥副本带入仓库历史
+- **Remove-ProjectDirectory H 键修复** — 旧代码遗留的裸键盘循环按 H（-2）会穿透为倒数第二项，现与其他菜单一致显示帮助后回到本页
+- **CI 双运行时测试** — 新增 Windows PowerShell 5.1 Pester job（钉版 5.7.1），运行时级行为分歧不再只有 pwsh 半边被验证
+- **使用统计与排序账号作用域化** — `Update-ModelUsage` 改为 `-AccountName -ModelId`（跨账号同名模型互不影响），新增 `Update-AccountUsage`；`Get-SortedModels -AccountName` 账号内排序，新增 `Get-SortedAccounts`
+- **「修改配置」两级化（`Edit-ModelConfig`）** — 账号 → 账号设置（名称/密钥/Base URL/Haiku 槽，改名联动 `defaultAccount`/`lastLaunch`）或模型设置（显示名称/实际模型名/上下文窗口/effort/fallback/子代理/Haiku 覆盖）；名称/实际模型/窗口/effort 变更后自动同步账号 settings 的 `modelPicker`
+- **移除账号/模型的安全化** — 移除账号时检查 settings 文件无其他账号引用才删除；移除模型同步清除指向它的 `lastLaunch` 并同步 `modelPicker`；删除配置（`Remove-ConfigAndSettings`）同时收集 `accounts[].configFile`（兼容旧 `models[].configFile`）
+- **`Build-EffectiveSettings` 自愈** — 生成前剥离账号基础中残留的按模型受管键（兼容迁移回退沿用旧 per-model settings 的场景），模型未配置子代理时不再泄漏基础文件中的旧 `CLAUDE_CODE_SUBAGENT_MODEL(_FORCE)`
+- **密钥遮蔽（`Get-MaskedToken`）** — 固定显示 `****` + 末 4 位，不再按前 8 位截取暴露大部分密钥
+- **文档与模板** — README/CLAUDE.md 全面更新为账号化流程与字段表；`config/claude-config.example.json` 升级为 accounts 结构；旧版按模型 settings 模板保留为公共配置模板来源（可手动清理）
+- **测试** — `tests/cboot.Tests.ps1` 28 → 84 用例：effective settings 各 env 组合、迁移（分组/归一/envOverrides/lastLaunch/备份/命名冲突/大小写敏感凭据/Haiku 不借用）、`Resolve-LaunchTarget`（跨账号/歧义/默认优先）、排序单元素、窗口 env、文件名守卫、`@(Get-AccountModelsList)` 嵌套防回归源码断言、BOM 守卫
+
+### Fixed
+
+- **`Get-ObjectProperty` 数组解包陷阱的调用侧修复** — 该辅助函数返回数组属性时会被 PowerShell 输出枚举解包（单元素数组变标量），`Bootstrap` 校验改用 `$config.accounts` / `$a.models` 直接属性访问（`ConvertFrom-Json` 嵌套数组原样保留），修复单账号/单模型配置被误判为「accounts 为空或不存在」进入不可恢复错误
+- **`Add-Model`/`Remove-Model` 嵌套数组损坏** — `Get-AccountModelsList` 已用 `,@()` 保护返回数组，调用侧再套 `@()` 会把整个模型数组嵌套成单元素，导致添加模型后 `claude-config.json` 的 models 变成 `[[...],{...}]`、账号 settings `model` 被置空；移除模型静默无效并可能改错 `defaultModel`。已去除多余包裹并新增源码断言防回归
+- **迁移健壮性** — 凭据分组键改为大小写敏感比较（token 仅大小写不同不再误合并）；max 归一的新 id 取真实模型名原大小写；`model` 字段判定与 env/HAIKU 差异比较改大小写敏感；账号级 Haiku 槽仅取基础模型值、不再借用其他模型的 HAIKU，基础无 Haiku 时账号 settings 不残留空键；默认模型条目重排到账号首位，使账号 settings 顶层 `model` 与 `defaultModel` 一致
+- **`Get-ModelProfileLabel`** — 账号名与模型名相同时也输出 `账号名/模型名`（与 `CLAUDE_PROFILE` 约定一致）
+- **交互菜单 H 键索引残留** — `Select-IndexFromMenu`/`Confirm-YesNoMenu` 按 H 后不再把 `-2` 留在选中索引（此前会导致高亮丢失、回车重开帮助或误取消）
+
 ## [1.0.12] - 2026-10-28
 
 ### Added
