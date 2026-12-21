@@ -22,7 +22,7 @@
 
 ## 2. 已实测确认的环境事实
 
-本机 Claude Code CLI：`2.1.346`（`C:\Users\MECHREVO\.local\bin\claude.exe`）。
+本机 Claude Code CLI：`2.1.346`（`%USERPROFILE%\.local\bin\claude.exe`）。
 
 - settings 支持：
   ```json

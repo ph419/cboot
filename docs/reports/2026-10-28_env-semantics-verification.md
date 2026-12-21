@@ -28,7 +28,7 @@
 - settings env 块覆盖 shell 继承同名变量；例外：Desktop app/自托管 launch environment 优先、managed settings 最高且免信任、project/.local 禁设清单（CLAUDE_CONFIG_DIR、HOME/TMPDIR/XDG_*、系统变量、遥测导出等）
 
 完整证据（URL + 引文 + 命令输出）存于研究工作流 journal：
-`C:\Users\MECHREVO\.claude\projects\D--cboot\f3cd23f7-cf76-440f-81dc-9b372f6db504\subagents\workflows\wf_a8784684-15b\journal.jsonl`
+`%USERPROFILE%\.claude\projects\<project>\<session>\subagents\workflows\wf_a8784684-15b\journal.jsonl`
 
 ---
 
