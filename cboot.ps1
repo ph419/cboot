@@ -15,6 +15,20 @@ $configPath = Join-Path $CONFIG_DIR "claude-config.json"
 $script:DirectLaunchArgs = $null
 # 启动提示（如旧版配置自动迁移完成），由主菜单 footer 或直启路径展示一次
 $script:StartupNotice = $null
+# 配置工作缓存（热路径复用内存对象 + 按路径/文件戳失效；公开 Get-Config 仍每次读盘）
+$script:ConfigWorkingCache = $null
+$script:LastSaveSucceeded = $false
+$script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+# Format-Json 常用缩进缓存（避免每行重复字符串乘法）
+$script:JsonIndentTable = @('')
+for ($ji = 1; $ji -le 32; $ji++) { $script:JsonIndentTable += ('  ' * $ji) }
+# 屏幕渲染状态（快速控制台增量更新用；无控制台/重定向时自动回退旧渲染）
+$script:ScreenState = $null
+$script:ScreenFrameKeys = $null
+$script:FastConsoleMode = $null
+$script:ScreenAnsiModeCache = $null
+$script:ScreenUtf8Active = $false
+$script:ScreenOrigEncoding = $null
 if ($args.Count -gt 0) {
     $dl = @{ account = $null; model = $null; project = $null; permission = $null }
     for ($i = 0; $i -lt $args.Count; $i++) {
@@ -28,83 +42,173 @@ if ($args.Count -gt 0) {
     $script:DirectLaunchArgs = $dl
 }
 
-# 格式化 JSON：2 空格缩进，冒号后单空格
+# 格式化 JSON：2 空格缩进，冒号后单空格（StringBuilder 单趟拼接 + 缩进表，避免数组 += 的 O(n²)）
 function Format-Json {
     [CmdletBinding()]
     param([Parameter(ValueFromPipeline=$true)][string]$Json)
     process {
         $Json = $Json -replace ':  +', ': '
         $indent = 0
-        $result = @()
-        foreach ($line in ($Json -split "`r?`n")) {
+        $sb = [System.Text.StringBuilder]::new(($Json.Length * 2) + 16)
+        $closeChars = [char[]]@('}', ']')
+        $indentTable = $script:JsonIndentTable
+        foreach ($line in $Json.Replace("`r`n", "`n").Replace("`r", "`n").Split([char]10)) {
             $t = $line.Trim()
             if ($t.Length -eq 0) { continue }
-            if ($t -match '^[}\]]') { $indent = [Math]::Max(0, $indent - 1) }
-            $result += ('  ' * $indent) + $t
-            if ($t -match '[{\[]\s*$' -and $t -notmatch '[}\]]') { $indent++ }
+            $first = $t[0]
+            if ($first -eq '}' -or $first -eq ']') { if ($indent -gt 0) { $indent-- } }
+            if ($indent -gt 0) {
+                if ($indent -lt $indentTable.Count) { [void]$sb.Append($indentTable[$indent]) }
+                else { [void]$sb.Append('  ' * $indent) }
+            }
+            [void]$sb.Append($t)
+            [void]$sb.Append("`r`n")
+            $last = $t[$t.Length - 1]
+            if (($last -eq '{' -or $last -eq '[') -and $t.IndexOfAny($closeChars) -lt 0) { $indent++ }
         }
-        ($result -join "`r`n") + "`r`n"
+        if ($sb.Length -eq 0) { [void]$sb.Append("`r`n") }
+        $sb.ToString()
     }
 }
 
 # 读取键盘输入的函数（支持循环选择）
+# 快速渲染模式下方向键在函数内部直接增量重绘并继续等待，避免主循环整屏重建；
+# 回车/ESC/H 返回并清空 ScreenState（下一次整屏渲染重新开始）。
 function Read-KeyInput {
     param(
         [int]$selectedIndex,
         [int]$maxIndex
     )
 
+    $useFastKeys = $script:FastConsoleMode
+    if ($null -eq $useFastKeys) { $useFastKeys = Test-FastConsole }
     while ($true) {
-        $key = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+        $vk = 0
+        if ($useFastKeys) {
+            try {
+                $ck = [Console]::ReadKey($true)
+                $k = $ck.Key
+                if ($k -eq [ConsoleKey]::UpArrow) { $vk = 38 }
+                elseif ($k -eq [ConsoleKey]::DownArrow) { $vk = 40 }
+                elseif ($k -eq [ConsoleKey]::Enter) { $vk = 13 }
+                elseif ($k -eq [ConsoleKey]::Escape) { $vk = 27 }
+                elseif ($k -eq [ConsoleKey]::H) { $vk = 72 }
+            } catch {
+                $useFastKeys = $false
+            }
+        }
+        if (-not $useFastKeys) {
+            $key = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            $vk = $key.VirtualKeyCode
+        }
 
-        switch ($key.VirtualKeyCode) {
-            38 { # 向上箭头
-                if ($selectedIndex -gt 0) {
-                    $selectedIndex--
-                } else {
-                    $selectedIndex = $maxIndex
-                }
-                return $selectedIndex, $false
+        if ($vk -eq 38 -or $vk -eq 40) { # 向上/向下箭头
+            $oldIndex = $selectedIndex
+            if ($vk -eq 38) {
+                if ($selectedIndex -gt 0) { $selectedIndex-- } else { $selectedIndex = $maxIndex }
+            } else {
+                if ($selectedIndex -lt $maxIndex) { $selectedIndex++ } else { $selectedIndex = 0 }
             }
-            40 { # 向下箭头
-                if ($selectedIndex -lt $maxIndex) {
-                    $selectedIndex++
-                } else {
-                    $selectedIndex = 0
-                }
-                return $selectedIndex, $false
-            }
-            13 { # 回车键
-                return $selectedIndex, $true
-            }
-            27 { # ESC键
-                return -1, $true
-            }
-            72 { # H键
-                return -2, $true
-            }
+            if (Update-ScreenSelection -OldIndex $oldIndex -NewIndex $selectedIndex) { continue }
+            Clear-ScreenState
+            return $selectedIndex, $false
+        }
+        if ($vk -eq 13) { # 回车键
+            Clear-ScreenState
+            return $selectedIndex, $true
+        }
+        if ($vk -eq 27) { # ESC键
+            Clear-ScreenState
+            return -1, $true
+        }
+        if ($vk -eq 72) { # H键
+            Clear-ScreenState
+            return -2, $true
         }
     }
 }
 
-# 读取配置
+# 读取配置（公开契约：每次读盘，返回新解析对象；测试/外部改写立即可见）
 function Get-Config {
     try {
-        $configContent = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
+        $configContent = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
         return ConvertFrom-Json $configContent
     } catch {
         return $null
     }
 }
 
-# 保存配置
+# 保存配置（静默失败；写入失败记录到 $script:LastSaveSucceeded 供缓存层判断）
 function Save-Config {
     param($config)
+    $script:LastSaveSucceeded = $false
     try {
         $configJson = $config | ConvertTo-Json -Depth 10 | Format-Json
-        Set-Content -LiteralPath $configPath -Value $configJson -Encoding UTF8
+        [System.IO.File]::WriteAllText($configPath, $configJson, $script:Utf8NoBom)
+        $script:LastSaveSucceeded = $true
     } catch {
         # 静默失败
+    }
+}
+
+# 将对象登记为当前 configPath 的工作缓存快照（文件戳 = LastWriteTimeUtc + Length）
+function Set-WorkingConfigCache {
+    param($Config)
+    try {
+        $fi = [System.IO.FileInfo]::new($configPath)
+        if (-not $fi.Exists) { $script:ConfigWorkingCache = $null; return }
+        $stamp = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"
+    } catch {
+        $script:ConfigWorkingCache = $null
+        return
+    }
+    $script:ConfigWorkingCache = @{
+        Path = [string]$configPath
+        Stamp = $stamp
+        Config = $Config
+    }
+}
+
+# 热路径读取配置：命中缓存返回同一对象（可原地修改后批量保存），文件被外部改写自动重载
+function Get-WorkingConfig {
+    param([switch]$ForceReload)
+    if ([string]::IsNullOrEmpty($configPath)) { return $null }
+    $pathStr = [string]$configPath
+    $cache = $script:ConfigWorkingCache
+    # 快速路径：仅用 FileInfo 获取文件戳；命中则不读盘不解析
+    $stamp = $null
+    try {
+        $fi = [System.IO.FileInfo]::new($configPath)
+        if (-not $fi.Exists) { $script:ConfigWorkingCache = $null; return $null }
+        $stamp = "$($fi.LastWriteTimeUtc.Ticks):$($fi.Length)"
+    } catch {
+        $script:ConfigWorkingCache = $null
+        return $null
+    }
+    if (-not $ForceReload -and $cache -and $cache.Path -eq $pathStr -and $cache.Stamp -eq $stamp) {
+        return $cache.Config
+    }
+    try {
+        $configContent = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
+        $cfg = ConvertFrom-Json $configContent
+    } catch {
+        $script:ConfigWorkingCache = $null
+        return $null
+    }
+    $script:ConfigWorkingCache = @{
+        Path = $pathStr
+        Stamp = $stamp
+        Config = $cfg
+    }
+    return $cfg
+}
+
+# 保存并同步工作缓存；失败时保留当前缓存对象（供调用方重试/回滚，避免重读磁盘丢待落盘变更）
+function Save-WorkingConfig {
+    param($Config)
+    Save-Config $Config
+    if ($script:LastSaveSucceeded) {
+        Set-WorkingConfigCache -Config $Config
     }
 }
 
@@ -168,6 +272,7 @@ function Read-HostWithCancel {
 
 # 确认取消操作
 function Confirm-Cancel {
+    Clear-ScreenState
     $selectedIndex = 0
     $selected = $false
 
@@ -185,8 +290,14 @@ function Confirm-Cancel {
         Write-Host ""
         Write-Host "使用方向键导航，回车选择" -ForegroundColor Gray
 
-        $selectedIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex 1
-        if ($selected -and $selectedIndex -eq -1) { return $false }
+        $newIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex 1
+        if ($selected -and $newIndex -eq -2) { # H - 显示帮助后返回确认页
+            Show-Help
+            $selected = $false
+            continue
+        }
+        if ($selected -and $newIndex -eq -1) { return $false }
+        $selectedIndex = $newIndex
     }
 
     return ($selectedIndex -eq 0)
@@ -620,9 +731,9 @@ function Build-EffectiveSettings {
     $configFile = [string](Get-ObjectProperty -Object $Account -Name 'configFile')
     if ([string]::IsNullOrWhiteSpace($configFile)) { throw "账号缺少 configFile" }
     $settingsPath = Join-Path $CONFIG_DIR $configFile
-    if (-not (Test-Path -LiteralPath $settingsPath)) { throw "账号配置文件不存在: $settingsPath" }
+    if (-not [System.IO.File]::Exists($settingsPath)) { throw "账号配置文件不存在: $settingsPath" }
 
-    $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $settings = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     $envObj = Get-ObjectProperty -Object $settings -Name 'env'
     if ($null -eq $envObj) {
         $envObj = [pscustomobject]@{}
@@ -698,23 +809,29 @@ function Build-EffectiveSettings {
 }
 
 # 将有效 settings 写入临时文件供 claude --settings 使用（调用方负责清理）
+# 临时文件仅被 claude 解析，无需格式化缩进 → 直接压缩输出，省去 Format-Json 开销
 function Write-EffectiveSettingsFile {
     param(
         [object]$Account,
         [object]$Model
     )
     $settings = Build-EffectiveSettings -Account $Account -Model $Model
-    $json = $settings | ConvertTo-Json -Depth 10 | Format-Json
+    $json = $settings | ConvertTo-Json -Depth 10 -Compress
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'cboot'
-    if (-not (Test-Path -LiteralPath $tempDir)) {
-        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-    }
+    [void][System.IO.Directory]::CreateDirectory($tempDir)
     # 清扫 >24h 的残留临时 settings（进程被强杀时 finally 不会执行；文件含凭据，不得无限期滞留）
-    Get-ChildItem -LiteralPath $tempDir -Filter 'settings-*.json' -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-24) } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    try {
+        $cutoff = [DateTime]::UtcNow.AddHours(-24)
+        foreach ($oldFile in [System.IO.Directory]::EnumerateFiles($tempDir, 'settings-*.json')) {
+            try {
+                if ([System.IO.File]::GetLastWriteTimeUtc($oldFile) -lt $cutoff) {
+                    [System.IO.File]::Delete($oldFile)
+                }
+            } catch {}
+        }
+    } catch {}
     $tempFile = Join-Path $tempDir ("settings-" + [guid]::NewGuid().ToString('N') + ".json")
-    Set-Content -LiteralPath $tempFile -Value $json -Encoding UTF8
+    [System.IO.File]::WriteAllText($tempFile, $json, $script:Utf8NoBom)
     return $tempFile
 }
 
@@ -1358,8 +1475,17 @@ function Initialize-Config {
             }
             Write-Host ""
             Write-Host "使用方向键选择，回车确认" -ForegroundColor Gray
-            $confirmIndex, $confirmSelected = Read-KeyInput -selectedIndex $confirmIndex -maxIndex 1
-            if ($confirmSelected -and $confirmIndex -eq -1) { $confirmIndex = 1; $confirmSelected = $true }
+            $newConfirmIndex, $newConfirmSelected = Read-KeyInput -selectedIndex $confirmIndex -maxIndex 1
+            if ($newConfirmSelected -and $newConfirmIndex -eq -2) { # H - 显示帮助后回到确认页（不丢已输入数据）
+                Show-Help
+                continue
+            }
+            if ($newConfirmSelected -and $newConfirmIndex -eq -1) {
+                $newConfirmIndex = 1
+                $newConfirmSelected = $true
+            }
+            $confirmIndex = $newConfirmIndex
+            $confirmSelected = $newConfirmSelected
         }
 
         if ($confirmIndex -eq 0) { break }
@@ -1431,7 +1557,8 @@ function Bootstrap {
             Initialize-Config
         }
 
-        $config = Get-Config
+        $config = Get-WorkingConfig -ForceReload
+        $configNeedsSave = $false
 
         # 读取失败 → 只能重新初始化
         if (-not $config) {
@@ -1483,7 +1610,7 @@ function Bootstrap {
                 $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
                 exit
             }
-            $config = Get-Config
+            $config = Get-WorkingConfig -ForceReload
             $script:StartupNotice = "已自动迁移旧版配置为账号结构（原 claude-config.json 已备份）"
         }
 
@@ -1568,17 +1695,17 @@ function Bootstrap {
             $needsSave = $false
             foreach ($a in @($config.accounts)) {
                 if ($null -eq $a.usageCount) {
-                    $a | Add-Member -MemberType NoteProperty -Name "usageCount" -Value 0 -Force
+                    Set-ObjectProperty -Object $a -Name 'usageCount' -Value 0
                     $needsSave = $true
                 }
                 foreach ($m in (Get-AccountModelsList -Account $a)) {
                     if ($null -eq $m.usageCount) {
-                        $m | Add-Member -MemberType NoteProperty -Name "usageCount" -Value 0 -Force
+                        Set-ObjectProperty -Object $m -Name 'usageCount' -Value 0
                         $needsSave = $true
                     }
                 }
             }
-            if ($needsSave) { Save-Config $config }
+            if ($needsSave) { $configNeedsSave = $true }
             break
         }
 
@@ -1805,7 +1932,7 @@ function Bootstrap {
             if (-not [string]::IsNullOrWhiteSpace($n)) { $validAccountNames += $n }
         }
         if ($validAccountNames.Count -eq 0) {
-            Save-Config $config
+            Save-WorkingConfig $config
             continue
         }
         $defaultAccount = [string](Get-ObjectProperty -Object $config -Name 'defaultAccount')
@@ -1886,15 +2013,19 @@ function Bootstrap {
             Set-ObjectProperty -Object $config -Name 'defaultPermission' -Value $permValue
         }
 
-        Save-Config $config
+        Save-WorkingConfig $config
         continue
     }
 
     # 确保 projects 是数组并补全 usageCount
-    if ($null -eq (Get-ObjectProperty -Object $config -Name 'projects')) {
+    # 注意直接检查属性存在性：Get-ObjectProperty 经管道返回空数组会被展开成 $null
+    $projectsProp = $config.PSObject.Properties['projects']
+    if (-not $projectsProp) {
         Set-ObjectProperty -Object $config -Name 'projects' -Value @()
+        $configNeedsSave = $true
     } elseif ($config.projects -isnot [array]) {
         Set-ObjectProperty -Object $config -Name 'projects' -Value @($config.projects)
+        $configNeedsSave = $true
     }
 
     for ($i = 0; $i -lt $config.projects.Count; $i++) {
@@ -1905,12 +2036,15 @@ function Bootstrap {
                 path = $project
                 usageCount = 0
             }
+            $configNeedsSave = $true
         } elseif ($null -eq (Get-ObjectProperty -Object $project -Name 'usageCount')) {
-            $project | Add-Member -MemberType NoteProperty -Name "usageCount" -Value 0 -Force
+            Set-ObjectProperty -Object $project -Name 'usageCount' -Value 0
+            $configNeedsSave = $true
         }
     }
 
-    Save-Config $config
+    # 仅在确有补全/归一化时写盘；已规范配置启动时不重复序列化整份 JSON
+    if ($configNeedsSave) { Save-WorkingConfig $config }
     return $config
 }
 
@@ -1918,15 +2052,16 @@ function Bootstrap {
 function Update-AccountUsage {
     param(
         [string]$AccountName,
-        [int]$delta
+        [int]$delta,
+        [switch]$NoSave
     )
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $account = Find-Account -Config $config -AccountName $AccountName
     if (-not $account) { return }
     $currentCount = Get-ObjectProperty -Object $account -Name 'usageCount'
     $current = if ($null -ne $currentCount) { [int]$currentCount } else { 0 }
     Set-ObjectProperty -Object $account -Name 'usageCount' -Value ([Math]::Max(0, $current + $delta))
-    Save-Config $config
+    if (-not $NoSave) { Save-WorkingConfig $config }
 }
 
 # 更新模型使用次数（账号作用域：不同账号可能配置同名模型 id）
@@ -1934,9 +2069,10 @@ function Update-ModelUsage {
     param(
         [string]$AccountName,
         [string]$ModelId,
-        [int]$delta
+        [int]$delta,
+        [switch]$NoSave
     )
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $account = Find-Account -Config $config -AccountName $AccountName
     if (-not $account) { return }
     $model = Find-ModelInAccount -Account $account -ModelId $ModelId
@@ -1944,24 +2080,34 @@ function Update-ModelUsage {
     $currentCount = Get-ObjectProperty -Object $model -Name 'usageCount'
     $current = if ($null -ne $currentCount) { [int]$currentCount } else { 0 }
     Set-ObjectProperty -Object $model -Name 'usageCount' -Value ([Math]::Max(0, $current + $delta))
-    Save-Config $config
+    if (-not $NoSave) { Save-WorkingConfig $config }
 }
 
 # 更新项目使用次数
 function Update-ProjectUsage {
     param(
         [string]$projectPath,
-        [int]$delta
+        [int]$delta,
+        [switch]$NoSave
     )
 
-    $config = Get-Config
+    $config = Get-WorkingConfig
     for ($i = 0; $i -lt $config.projects.Count; $i++) {
         $p = $config.projects[$i]
         $path = if ($p -is [string]) { $p } else { $p.path }
         if ($path -eq $projectPath) {
-            $currentCount = if ($p.usageCount) { $p.usageCount } else { 0 }
-            $config.projects[$i] | Add-Member -MemberType NoteProperty -Name "usageCount" -Value ([Math]::Max(0, $currentCount + $delta)) -Force
-            Save-Config $config
+            $currentProp = Get-ObjectProperty -Object $p -Name 'usageCount'
+            $currentCount = if ($null -ne $currentProp) { [int]$currentProp } else { 0 }
+            $newCount = [Math]::Max(0, $currentCount + $delta)
+            if ($p -is [string]) {
+                # 旧格式纯字符串条目归一化为标准对象（字符串上 Add-Member 不会写回数组元素）
+                $config.projects[$i] = @{ path = $p; usageCount = $newCount }
+            } else {
+                # 用 Set-ObjectProperty 兼容 hashtable（内存归一化产物）与 PSCustomObject：
+                # 对 hashtable 用 Add-Member -Force 只会加影子 NoteProperty，底层键不会更新，落盘丢失增量
+                Set-ObjectProperty -Object $config.projects[$i] -Name 'usageCount' -Value $newCount
+            }
+            if (-not $NoSave) { Save-WorkingConfig $config }
             break
         }
     }
@@ -1972,7 +2118,7 @@ $script:removedProjectsCount = 0
 
 # 获取按使用次数排序的项目列表（同时清理无效目录）
 function Get-SortedProjects {
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $validProjects = @()
     $removedCount = 0
 
@@ -1984,7 +2130,7 @@ function Get-SortedProjects {
             $removedCount++
             continue
         }
-        if (Test-Path -LiteralPath $path -PathType Container) {
+        if ([System.IO.Directory]::Exists($path)) {
             if ($p -is [string]) {
                 $validProjects += @{ path = $p; usageCount = 0 }
             } else {
@@ -1997,11 +2143,457 @@ function Get-SortedProjects {
 
     if ($removedCount -gt 0) {
         $config.projects = $validProjects
-        Save-Config $config
+        Save-WorkingConfig $config
     }
 
     $script:removedProjectsCount = $removedCount
     return ,@($validProjects | Sort-Object -Property usageCount -Descending)
+}
+
+# ============================================================
+# 屏幕渲染引擎：控制台直写 + 方向键增量高亮 + 非控制台回退
+# 设计：全屏只在进入/切换菜单时绘制一次；方向键由 Read-KeyInput 内部
+# 调用 Update-ScreenSelection 仅重绘旧/新两行，避免 Clear-Host + 全量 Write-Host。
+# ============================================================
+
+# ANSI 颜色码表（Windows Terminal / VS Code 终端等支持 VT 的宿主）
+$script:AnsiFgCodes = @{
+    Black = 30; DarkRed = 31; DarkGreen = 32; DarkYellow = 33; DarkBlue = 34; DarkMagenta = 35; DarkCyan = 36; Gray = 37
+    DarkGray = 90; Red = 91; Green = 92; Yellow = 93; Blue = 94; Magenta = 95; Cyan = 96; White = 97
+}
+$script:AnsiBgCodes = @{
+    Black = 40; DarkRed = 41; DarkGreen = 42; DarkYellow = 43; DarkBlue = 44; DarkMagenta = 45; DarkCyan = 46; Gray = 47
+    DarkGray = 100; Red = 101; Green = 102; Yellow = 103; Blue = 104; Magenta = 105; Cyan = 106; White = 107
+}
+$script:ConsoleColorMap = @{
+    Black = [ConsoleColor]::Black; DarkRed = [ConsoleColor]::DarkRed; DarkGreen = [ConsoleColor]::DarkGreen; DarkYellow = [ConsoleColor]::DarkYellow
+    DarkBlue = [ConsoleColor]::DarkBlue; DarkMagenta = [ConsoleColor]::DarkMagenta; DarkCyan = [ConsoleColor]::DarkCyan; Gray = [ConsoleColor]::Gray
+    DarkGray = [ConsoleColor]::DarkGray; Red = [ConsoleColor]::Red; Green = [ConsoleColor]::Green; Yellow = [ConsoleColor]::Yellow
+    Blue = [ConsoleColor]::Blue; Magenta = [ConsoleColor]::Magenta; Cyan = [ConsoleColor]::Cyan; White = [ConsoleColor]::White
+}
+$script:AnsiPrefixCache = @{}
+$script:EmptyScreenLine = $null
+
+function Test-FastConsole {
+    if ($null -ne $script:FastConsoleMode) { return $script:FastConsoleMode }
+    $script:FastConsoleMode = $false
+    try {
+        if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) { return $false }
+        $w = [Console]::WindowWidth
+        $h = [Console]::WindowHeight
+        if ($w -lt 20 -or $h -lt 5) { return $false }
+        $script:FastConsoleMode = $true
+    } catch {
+        $script:FastConsoleMode = $false
+    }
+    return $script:FastConsoleMode
+}
+
+# 终端支持 VT 时启用 ANSI 批量帧路径：Win11 conhost / Windows Terminal / VS Code 终端
+function Test-ScreenAnsiMode {
+    if ($null -ne $script:ScreenAnsiModeCache) { return $script:ScreenAnsiModeCache }
+    $script:ScreenAnsiModeCache = $false
+    if (-not (Test-FastConsole)) { return $false }
+    if ($env:WT_SESSION) { $script:ScreenAnsiModeCache = $true; return $true }
+    if ($env:TERM_PROGRAM -eq 'vscode' -or $env:TERM_PROGRAM -eq 'Windows_Terminal') { $script:ScreenAnsiModeCache = $true; return $true }
+    try {
+        if ($Host.UI.PSObject.Properties['SupportsVirtualTerminal'] -and $Host.UI.SupportsVirtualTerminal) {
+            $script:ScreenAnsiModeCache = $true
+        }
+    } catch {
+        $script:ScreenAnsiModeCache = $false
+    }
+    return $script:ScreenAnsiModeCache
+}
+
+# 快速渲染通过 [Console]::Write 输出：切到 UTF-8 防止非 GBK 字符（emoji/生僻字）变问号；
+# 启动子进程/退出前恢复原编码，避免污染调用方终端。
+function Enable-ScreenUtf8 {
+    if ($script:ScreenUtf8Active) { return }
+    try {
+        $curEnc = [Console]::OutputEncoding
+        if ($curEnc.CodePage -ne 65001) {
+            $script:ScreenOrigEncoding = $curEnc
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+            $script:ScreenUtf8Active = $true
+        }
+    } catch {}
+}
+
+function Restore-ScreenEncoding {
+    if ($script:ScreenUtf8Active -and $null -ne $script:ScreenOrigEncoding) {
+        try { [Console]::OutputEncoding = $script:ScreenOrigEncoding } catch {}
+    }
+    $script:ScreenUtf8Active = $false
+    $script:ScreenOrigEncoding = $null
+}
+
+# 退出屏幕状态并恢复控制台默认颜色（仅在确认键/回退时调用，方向键期间保持高亮色）
+function Clear-ScreenState {
+    $s = $script:ScreenState
+    if ($s -and $s.Mode -eq 'console') {
+        try {
+            [Console]::ForegroundColor = $s.OrigFg
+            [Console]::BackgroundColor = $s.OrigBg
+        } catch {}
+    }
+    $script:ScreenState = $null
+}
+
+# 将字符串或 {Text/Fg/Bg/Parts} 行描述统一为可渲染的行对象
+# 快路径：单段文本行（菜单绝大多数行）直接构造，避免 List/try-catch/重复 ANSI 拼接
+function ConvertTo-ScreenLine {
+    param([object]$Line)
+    $colorMap = $script:ConsoleColorMap
+    $prefixCache = $script:AnsiPrefixCache
+
+    # 纯文本行（空串复用静态对象）
+    if ($Line -is [string]) {
+        if ($Line.Length -eq 0) {
+            if ($null -eq $script:EmptyScreenLine) {
+                $emptyPart = @{ Text = ''; Fg = 'White'; Bg = $null; FgColor = [ConsoleColor]::White; BgColor = $null; Ansi = "$([char]27)[0;97m" }
+                $script:EmptyScreenLine = @{ Parts = @($emptyPart); Text = '' }
+            }
+            return $script:EmptyScreenLine
+        }
+        $prefix = $prefixCache['White|']
+        if ($null -eq $prefix) {
+            $prefix = "$([char]27)[0;97m"
+            $prefixCache['White|'] = $prefix
+        }
+        $part = @{ Text = $Line; Fg = 'White'; Bg = $null; FgColor = [ConsoleColor]::White; BgColor = $null; Ansi = $prefix }
+        return @{ Parts = @($part); Text = $Line }
+    }
+    if ($null -eq $Line) { return (ConvertTo-ScreenLine -Line '') }
+
+    $isDict = $Line -is [System.Collections.IDictionary]
+    if ($isDict -and -not $Line.Contains('Parts')) {
+        $text = ''
+        if ($Line.Contains('Text') -and $null -ne $Line['Text']) { $text = [string]$Line['Text'] }
+        $fg = 'White'; $bg = $null
+        if ($Line.Contains('Fg') -and $Line['Fg']) { $fg = [string]$Line['Fg'] }
+        if ($Line.Contains('Bg') -and $Line['Bg']) { $bg = [string]$Line['Bg'] }
+        $fgColor = $colorMap[$fg]
+        if ($null -eq $fgColor) { $fgColor = [ConsoleColor]::White }
+        $bgColor = $null
+        if ($bg) { $bgColor = $colorMap[$bg] }
+        $cacheKey = "$fg|$bg"
+        $ansi = $prefixCache[$cacheKey]
+        if ($null -eq $ansi) {
+            $fgCode = if ($script:AnsiFgCodes.ContainsKey($fg)) { $script:AnsiFgCodes[$fg] } else { 37 }
+            $esc = [char]27
+            if ($null -ne $bgColor) {
+                $bgCode = if ($script:AnsiBgCodes.ContainsKey($bg)) { $script:AnsiBgCodes[$bg] } else { 49 }
+                $ansi = "$esc[0;${fgCode};${bgCode}m"
+            } else {
+                $ansi = "$esc[0;${fgCode}m"
+            }
+            $prefixCache[$cacheKey] = $ansi
+        }
+        $part = @{ Text = $text; Fg = $fg; Bg = $bg; FgColor = $fgColor; BgColor = $bgColor; Ansi = $ansi }
+        return @{ Parts = @($part); Text = $text }
+    }
+
+    # 多段行（「已选择」摘要）：$Line = @{ Parts = @(...) }
+    if ($isDict) { return (ConvertTo-ScreenLineParts -Parts $Line['Parts']) }
+    return (ConvertTo-ScreenLineParts -Parts @([string]$Line))
+}
+
+# 多段行归一化（摘要等少数组件使用；独立函数让首屏快路径不必编译这段代码）
+function ConvertTo-ScreenLineParts {
+    param([object]$Parts)
+    $colorMap = $script:ConsoleColorMap
+    $prefixCache = $script:AnsiPrefixCache
+    $rawParts = @()
+    foreach ($p in @($Parts)) {
+        if ($p -is [string]) { $rawParts += @{ Text = $p } }
+        elseif ($p -is [System.Collections.IDictionary]) { $rawParts += $p }
+        else { $rawParts += @{ Text = [string]$p } }
+    }
+    $outParts = @()
+    $textSb = [System.Text.StringBuilder]::new()
+    $esc = [char]27
+    foreach ($rp in $rawParts) {
+        $text = ''; $fg = 'White'; $bg = $null
+        if ($rp -is [System.Collections.IDictionary]) {
+            if ($rp.Contains('Text') -and $null -ne $rp['Text']) { $text = [string]$rp['Text'] }
+            if ($rp.Contains('Fg') -and $rp['Fg']) { $fg = [string]$rp['Fg'] }
+            if ($rp.Contains('Bg') -and $rp['Bg']) { $bg = [string]$rp['Bg'] }
+        }
+        $fgColor = $colorMap[$fg]
+        if ($null -eq $fgColor) { $fgColor = [ConsoleColor]::White }
+        $bgColor = $null
+        if ($bg) { $bgColor = $colorMap[$bg] }
+        $cacheKey = "$fg|$bg"
+        $ansi = $prefixCache[$cacheKey]
+        if ($null -eq $ansi) {
+            $fgCode = if ($script:AnsiFgCodes.ContainsKey($fg)) { $script:AnsiFgCodes[$fg] } else { 37 }
+            if ($null -ne $bgColor) {
+                $bgCode = if ($script:AnsiBgCodes.ContainsKey($bg)) { $script:AnsiBgCodes[$bg] } else { 49 }
+                $ansi = "$esc[0;${fgCode};${bgCode}m"
+            } else {
+                $ansi = "$esc[0;${fgCode}m"
+            }
+            $prefixCache[$cacheKey] = $ansi
+        }
+        [void]$textSb.Append($text)
+        $outParts += @{ Text = $text; Fg = $fg; Bg = $bg; FgColor = $fgColor; BgColor = $bgColor; Ansi = $ansi }
+    }
+    return @{ Parts = $outParts; Text = $textSb.ToString() }
+}
+
+# 渲染整屏。$Selectable 每项：@{ Row=行号; Text=文本; NormalFg/NormalBg/SelectedFg/SelectedBg=颜色名 }
+function Show-ScreenFrame {
+    param(
+        [array]$Lines = @(),
+        [array]$Selectable = @(),
+        [int]$SelectedIndex = -1
+    )
+
+    $normalized = New-Object System.Collections.Generic.List[object]
+    $maxLen = 0
+    foreach ($line in @($Lines)) {
+        $n = ConvertTo-ScreenLine -Line $line
+        [void]$normalized.Add($n)
+        if ($n.Text.Length -gt $maxLen) { $maxLen = $n.Text.Length }
+    }
+    $count = $normalized.Count
+    $fast = Test-FastConsole
+    $w = 0; $h = 0
+    if ($fast) {
+        try { $w = [Console]::WindowWidth; $h = [Console]::WindowHeight } catch { $fast = $false }
+    }
+    if ($fast -and ($count -gt $h -or $h -lt 5)) { $fast = $false }
+    if ($fast) {
+        foreach ($n in $normalized) {
+            # 制表符宽度不定：直接回退旧渲染，避免行回绕/列错位
+            if ($n.Text.IndexOf("`t") -ge 0) { $fast = $false; break }
+        }
+    }
+    if ($fast -and $maxLen * 2 -ge $w) {
+        foreach ($n in $normalized) {
+            if ($n.Text.Length * 2 -ge $w) {
+                $text = $n.Text
+                # 保守估算：>= U+1100 的字符一律按双宽计（覆盖 CJK/全角/BMP emoji 与代理对）
+                $wide = [regex]::Matches($text, '[\u1100-\uFFFF]').Count
+                if (($text.Length + $wide) -ge $w) { $fast = $false; break }
+            }
+        }
+    }
+
+    if (-not $fast) {
+        # 非交互控制台 / 重定向 / 行超宽 / 超高：回退旧渲染，保证输出与换行行为一致
+        Write-ScreenFrameLegacy -Lines $normalized
+        return
+    }
+
+    $selNorm = @($Selectable)
+
+    $useAnsi = Test-ScreenAnsiMode
+    Enable-ScreenUtf8
+    $origFg = [ConsoleColor]::Gray
+    $origBg = [ConsoleColor]::Black
+    try { $origFg = [Console]::ForegroundColor; $origBg = [Console]::BackgroundColor } catch {}
+    $cursorRow = [Math]::Min($count, $h - 1)
+
+    if ($useAnsi) {
+        $esc = [char]27
+        $sb = [System.Text.StringBuilder]::new(1024)
+        # ESC[2J ESC[3J ESC[H 与 Clear-Host 一致（含清滚动缓冲，避免只清视口导致视口错位）
+        [void]$sb.Append("$esc[2J$esc[3J$esc[H")
+        for ($i = 0; $i -lt $count; $i++) {
+            if ($i -gt 0) { [void]$sb.Append("$esc[$($i + 1);1H") }
+            foreach ($p in $normalized[$i].Parts) {
+                [void]$sb.Append($p.Ansi)
+                [void]$sb.Append($p.Text)
+            }
+        }
+        [void]$sb.Append("$esc[0m$esc[$($cursorRow + 1);1H")
+        try { [Console]::Write($sb.ToString()) } catch {
+            $script:ScreenState = $null
+            return
+        }
+    } elseif (-not (Write-ScreenFrameConsole -Lines $normalized -Height $h -Width $w -OrigFg $origFg -OrigBg $origBg -CursorRow $cursorRow)) {
+        $script:ScreenState = $null
+        return
+    }
+
+    $script:ScreenState = @{
+        Active = $true
+        Mode = if ($useAnsi) { 'ansi' } else { 'console' }
+        OrigFg = $origFg
+        OrigBg = $origBg
+        CurrentFg = $origFg
+        CurrentBg = $origBg
+        Width = $w
+        Height = $h
+        CursorRow = $cursorRow
+        Selectable = $selNorm
+        SelectedIndex = $SelectedIndex
+    }
+}
+
+# 旧渲染回退（非控制台/重定向/超宽超高）：保持与原 Write-Host 行为逐字一致
+function Write-ScreenFrameLegacy {
+    param([array]$Lines)
+    Clear-ScreenState
+    Clear-Host
+    foreach ($n in $Lines) {
+        $parts = $n.Parts
+        for ($pi = 0; $pi -lt $parts.Count; $pi++) {
+            $p = $parts[$pi]
+            $noNewline = $pi -lt ($parts.Count - 1)
+            if ($p.Bg) {
+                if ($noNewline) { Write-Host $p.Text -NoNewline -ForegroundColor $p.Fg -BackgroundColor $p.Bg }
+                else { Write-Host $p.Text -ForegroundColor $p.Fg -BackgroundColor $p.Bg }
+            } else {
+                if ($noNewline) { Write-Host $p.Text -NoNewline -ForegroundColor $p.Fg }
+                else { Write-Host $p.Text -ForegroundColor $p.Fg }
+            }
+        }
+    }
+}
+
+# 控制台 API 整屏绘制（终端无 VT 时使用；ANSI 可用时不会编译/调用本函数）
+function Write-ScreenFrameConsole {
+    param([array]$Lines, [int]$Height, [int]$Width, [ConsoleColor]$OrigFg, [ConsoleColor]$OrigBg, [int]$CursorRow)
+    try {
+        $blank = ' ' * $Width
+        # 单次写入整屏空白：避免逐行 SetCursorPosition 循环（约 1.6ms → 0.7ms）
+        $bigBlank = $blank + (("`r`n" + $blank) * ($Height - 1))
+        [Console]::SetCursorPosition(0, 0)
+        [Console]::Write($bigBlank)
+        $curFg = $OrigFg
+        $curBg = $OrigBg
+        for ($i = 0; $i -lt $Lines.Count; $i++) {
+            [Console]::SetCursorPosition(0, $i)
+            foreach ($p in $Lines[$i].Parts) {
+                if ($p.FgColor -ne $curFg) { [Console]::ForegroundColor = $p.FgColor; $curFg = $p.FgColor }
+                $wantBg = if ($null -ne $p.BgColor) { $p.BgColor } else { $OrigBg }
+                if ($wantBg -ne $curBg) { [Console]::BackgroundColor = $wantBg; $curBg = $wantBg }
+                [Console]::Write($p.Text)
+            }
+        }
+        [Console]::SetCursorPosition(0, $CursorRow)
+        if ($curFg -ne $OrigFg) { [Console]::ForegroundColor = $OrigFg }
+        if ($curBg -ne $OrigBg) { [Console]::BackgroundColor = $OrigBg }
+        return $true
+    } catch {
+        try { [Console]::ForegroundColor = $OrigFg; [Console]::BackgroundColor = $OrigBg } catch {}
+        return $false
+    }
+}
+
+# 方向键增量更新（轻量入口：按渲染模式分派，首键只编译当前模式所需实现）
+function Update-ScreenSelection {
+    param([int]$OldIndex, [int]$NewIndex)
+
+    $state = $script:ScreenState
+    if ($null -eq $state -or -not $state.Active) { return $false }
+    if ($state.SelectedIndex -ne $OldIndex) { return $false }
+    $sel = $state.Selectable
+    if ($null -eq $sel -or $OldIndex -lt 0 -or $NewIndex -lt 0 -or $OldIndex -ge $sel.Count -or $NewIndex -ge $sel.Count) { return $false }
+    if ($OldIndex -eq $NewIndex) { return $true }
+    # 窗口尺寸变化后行列布局失效：返回 false 交由调用方整屏重绘
+    try {
+        if ([Console]::WindowWidth -ne $state.Width -or [Console]::WindowHeight -ne $state.Height) { return $false }
+    } catch { return $false }
+    $oldEntry = $sel[$OldIndex]
+    $newEntry = $sel[$NewIndex]
+    if ($state.Mode -eq 'ansi') {
+        return (Update-ScreenSelectionAnsi -State $state -OldEntry $oldEntry -NewEntry $newEntry -NewIndex $NewIndex)
+    }
+    return (Update-ScreenSelectionConsole -State $state -OldEntry $oldEntry -NewEntry $newEntry -NewIndex $NewIndex)
+}
+
+# ANSI 路径：两行合并为单次写入（Windows Terminal / Win11 conhost 默认 VT）
+function Update-ScreenSelectionAnsi {
+    param($State, $OldEntry, $NewEntry, [int]$NewIndex)
+    $oldRow = [int]$OldEntry.Row
+    $newRow = [int]$NewEntry.Row
+    $oldText = [string]$OldEntry.Text
+    $newText = [string]$NewEntry.Text
+    $oldFg = [string]$OldEntry.NormalFg
+    $oldBg = $OldEntry.NormalBg
+    $newFg = [string]$NewEntry.SelectedFg
+    $newBg = $NewEntry.SelectedBg
+    $esc = [char]27
+    $prefixCache = $script:AnsiPrefixCache
+    $oldKey = "$oldFg|$oldBg"
+    $oldAnsi = $prefixCache[$oldKey]
+    if ($null -eq $oldAnsi) {
+        $fgCode = if ($script:AnsiFgCodes.ContainsKey($oldFg)) { $script:AnsiFgCodes[$oldFg] } else { 37 }
+        if ($oldBg) {
+            $bgCode = if ($script:AnsiBgCodes.ContainsKey($oldBg)) { $script:AnsiBgCodes[$oldBg] } else { 49 }
+            $oldAnsi = "$esc[0;${fgCode};${bgCode}m"
+        } else { $oldAnsi = "$esc[0;${fgCode}m" }
+        $prefixCache[$oldKey] = $oldAnsi
+    }
+    $newKey = "$newFg|$newBg"
+    $newAnsi = $prefixCache[$newKey]
+    if ($null -eq $newAnsi) {
+        $fgCode = if ($script:AnsiFgCodes.ContainsKey($newFg)) { $script:AnsiFgCodes[$newFg] } else { 37 }
+        if ($newBg) {
+            $bgCode = if ($script:AnsiBgCodes.ContainsKey($newBg)) { $script:AnsiBgCodes[$newBg] } else { 49 }
+            $newAnsi = "$esc[0;${fgCode};${bgCode}m"
+        } else { $newAnsi = "$esc[0;${fgCode}m" }
+        $prefixCache[$newKey] = $newAnsi
+    }
+    $sb = [System.Text.StringBuilder]::new(192)
+    [void]$sb.Append("$esc[$($oldRow + 1);1H")
+    [void]$sb.Append($oldAnsi)
+    [void]$sb.Append($oldText)
+    [void]$sb.Append("$esc[$($newRow + 1);1H")
+    [void]$sb.Append($newAnsi)
+    [void]$sb.Append($newText)
+    [void]$sb.Append("$esc[0m$esc[$($State.CursorRow + 1);1H")
+    try { [Console]::Write($sb.ToString()) } catch { $script:ScreenState = $null; return $false }
+    $State.SelectedIndex = $NewIndex
+    return $true
+}
+
+# 控制台 API 路径（终端不支持 VT 时使用）
+function Update-ScreenSelectionConsole {
+    param($State, $OldEntry, $NewEntry, [int]$NewIndex)
+    $oldRow = [int]$OldEntry.Row
+    $newRow = [int]$NewEntry.Row
+    $oldText = [string]$OldEntry.Text
+    $newText = [string]$NewEntry.Text
+    $colorMap = $script:ConsoleColorMap
+    $oldFgColor = $colorMap[[string]$OldEntry.NormalFg]
+    if ($null -eq $oldFgColor) { $oldFgColor = [ConsoleColor]::White }
+    $newFgColor = $colorMap[[string]$NewEntry.SelectedFg]
+    if ($null -eq $newFgColor) { $newFgColor = [ConsoleColor]::White }
+    $oldBgColor = if ($OldEntry.NormalBg) { $colorMap[[string]$OldEntry.NormalBg] } else { $null }
+    $newBgColor = if ($NewEntry.SelectedBg) { $colorMap[[string]$NewEntry.SelectedBg] } else { $null }
+    $origBg = $State.OrigBg
+    $curFg = $State.CurrentFg
+    $curBg = $State.CurrentBg
+    try {
+        [Console]::SetCursorPosition(0, $oldRow)
+        if ($oldFgColor -ne $curFg) { [Console]::ForegroundColor = $oldFgColor; $curFg = $oldFgColor }
+        $wantOldBg = if ($null -ne $oldBgColor) { $oldBgColor } else { $origBg }
+        if ($wantOldBg -ne $curBg) { [Console]::BackgroundColor = $wantOldBg; $curBg = $wantOldBg }
+        [Console]::Write($oldText)
+        if ($newRow -eq ($oldRow + 1)) {
+            [Console]::Write("`r`n")
+        } else {
+            [Console]::SetCursorPosition(0, $newRow)
+        }
+        if ($newFgColor -ne $curFg) { [Console]::ForegroundColor = $newFgColor; $curFg = $newFgColor }
+        $wantNewBg = if ($null -ne $newBgColor) { $newBgColor } else { $origBg }
+        if ($wantNewBg -ne $curBg) { [Console]::BackgroundColor = $wantNewBg; $curBg = $wantNewBg }
+        [Console]::Write($newText)
+        [Console]::SetCursorPosition(0, $State.CursorRow)
+    } catch {
+        try { [Console]::ForegroundColor = $State.OrigFg; [Console]::BackgroundColor = $State.OrigBg } catch {}
+        $script:ScreenState = $null
+        return $false
+    }
+    $State.CurrentFg = $curFg
+    $State.CurrentBg = $curBg
+    $State.SelectedIndex = $NewIndex
+    return $true
 }
 
 # 显示带选择的菜单函数
@@ -2013,26 +2605,24 @@ function Show-MenuWithSelection {
         [string]$footer = ""
     )
 
-    Clear-Host
-    Write-Host "=== Claude 启动器 ===" -ForegroundColor Green
-    Write-Host ""
-
-    Write-Host $title -ForegroundColor Yellow
-    Write-Host ""
+    $lines = @()
+    $selectable = @()
+    $lines += @{ Text = "=== Claude 启动器 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += @{ Text = $title; Fg = "Yellow" }
+    $lines += ""
 
     for ($i = 0; $i -lt $items.Count; $i++) {
-        if ($i -eq $selectedIndex) {
-            Write-Host "  $($items[$i])" -ForegroundColor Green -BackgroundColor Black
-        } else {
-            Write-Host "  $($items[$i])" -ForegroundColor White
-        }
+        $normal = @{ Text = "  $($items[$i])"; Fg = "White" }
+        $selected = @{ Text = "  $($items[$i])"; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($i -eq $selectedIndex) { $lines += $selected } else { $lines += $normal }
     }
 
-    Write-Host ""
-    if ($footer) {
-        Write-Host $footer -ForegroundColor Cyan
-    }
-    Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+    $lines += ""
+    if ($footer) { $lines += @{ Text = $footer; Fg = "Cyan" } }
+    $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
+    Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $selectedIndex
 }
 
 # 权限模式定义（--permission-mode 合法取值，按菜单展示顺序；manual 为 default 的 CLI 别名，不单列）
@@ -2248,22 +2838,23 @@ function Select-IndexFromMenu {
     if (-not $Labels -or $Labels.Count -eq 0) { return -1 }
     $idx = 0
     while ($true) {
-        Clear-Host
-        Write-Host "=== $Title ===" -ForegroundColor Green
-        Write-Host ""
+        $lines = @()
+        $selectable = @()
+        $lines += @{ Text = "=== $Title ==="; Fg = "Green" }
+        $lines += ""
         if ($PromptLabel) {
-            Write-Host $PromptLabel -ForegroundColor Yellow
-            Write-Host ""
+            $lines += @{ Text = $PromptLabel; Fg = "Yellow" }
+            $lines += ""
         }
         for ($i = 0; $i -lt $Labels.Count; $i++) {
-            if ($i -eq $idx) {
-                Write-Host "  $($Labels[$i])" -ForegroundColor $AccentColor -BackgroundColor Black
-            } else {
-                Write-Host "  $($Labels[$i])" -ForegroundColor White
-            }
+            $normal = @{ Text = "  $($Labels[$i])"; Fg = "White" }
+            $selected = @{ Text = "  $($Labels[$i])"; Fg = $AccentColor; Bg = "Black" }
+            $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = $AccentColor; SelectedBg = "Black" }
+            if ($i -eq $idx) { $lines += $selected } else { $lines += $normal }
         }
-        Write-Host ""
-        Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+        $lines += ""
+        $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
+        Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $idx
         $newIdx, $selected = Read-KeyInput -selectedIndex $idx -maxIndex ($Labels.Count - 1)
         if ($selected) {
             if ($newIdx -eq -1) { return -1 }
@@ -2306,7 +2897,7 @@ function Select-ModelMenu {
 
 # 按使用次数排序获取账号/模型
 function Get-SortedAccounts {
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $accounts = Get-ObjectProperty -Object $config -Name 'accounts'
     if (-not $accounts) { return ,@() }
     return ,@($accounts | Sort-Object -Property usageCount -Descending)
@@ -2315,34 +2906,55 @@ function Get-SortedAccounts {
 function Get-SortedModels {
     param([string]$AccountName)
     if ([string]::IsNullOrWhiteSpace($AccountName)) { return ,@() }
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $account = Find-Account -Config $config -AccountName $AccountName
     if (-not $account) { return ,@() }
     $models = Get-AccountModelsList -Account $account
     return ,@($models | Sort-Object -Property usageCount -Descending)
 }
 
-# 显示状态摘要的函数
-function Show-SelectionSummary {
+# 生成「已选择」摘要行（供各选择菜单复用）
+function Get-SelectionSummaryLines {
     param(
         [string]$accountName = "",
         [string]$modelName = "",
         [string]$projectPath = ""
     )
 
-    Write-Host "── 已选择 ──" -ForegroundColor DarkGray
-    Write-Host "  账号: " -NoNewline -ForegroundColor Gray
-    if ($accountName) { Write-Host $accountName -ForegroundColor Cyan } else { Write-Host "(未选择)" -ForegroundColor DarkGray }
+    $lines = @()
+    $lines += @{ Text = "── 已选择 ──"; Fg = "DarkGray" }
+    $accountPart = if ($accountName) { @{ Text = $accountName; Fg = "Cyan" } } else { @{ Text = "(未选择)"; Fg = "DarkGray" } }
+    $lines += @{ Parts = @(@{ Text = "  账号: "; Fg = "Gray" }, $accountPart) }
     if ($accountName -or $modelName) {
-        Write-Host "  模型: " -NoNewline -ForegroundColor Gray
-        if ($modelName) { Write-Host $modelName -ForegroundColor Cyan } else { Write-Host "(未选择)" -ForegroundColor DarkGray }
+        $modelPart = if ($modelName) { @{ Text = $modelName; Fg = "Cyan" } } else { @{ Text = "(未选择)"; Fg = "DarkGray" } }
+        $lines += @{ Parts = @(@{ Text = "  模型: "; Fg = "Gray" }, $modelPart) }
     }
     if ($projectPath) {
-        $shortPath = if ($projectPath.Length -gt 50) { "..." + $projectPath.Substring($projectPath.Length - 47) } else { $projectPath }
-        Write-Host "  项目: " -NoNewline -ForegroundColor Gray
-        Write-Host $shortPath -ForegroundColor Cyan
+        $shortPath = $projectPath
+        if ($projectPath.Length -gt 50) {
+            $start = $projectPath.Length - 47
+            # 避免从 UTF-16 代理对中间截断（长路径含 emoji 等非 BMP 字符）
+            if ($start -gt 0 -and $start -lt $projectPath.Length -and
+                [char]::IsHighSurrogate($projectPath[$start - 1]) -and [char]::IsLowSurrogate($projectPath[$start])) {
+                $start++
+            }
+            $shortPath = "..." + $projectPath.Substring($start)
+        }
+        $lines += @{ Parts = @(@{ Text = "  项目: "; Fg = "Gray" }, @{ Text = $shortPath; Fg = "Cyan" }) }
     }
-    Write-Host ""
+    $lines += ""
+    return ,$lines
+}
+
+# 显示状态摘要的函数（保留兼容入口）
+function Show-SelectionSummary {
+    param(
+        [string]$accountName = "",
+        [string]$modelName = "",
+        [string]$projectPath = ""
+    )
+    $lines = Get-SelectionSummaryLines -accountName $accountName -modelName $modelName -projectPath $projectPath
+    Show-ScreenFrame -Lines $lines
 }
 
 function Show-AccountSelection {
@@ -2351,17 +2963,19 @@ function Show-AccountSelection {
         [array]$sortedAccounts
     )
 
-    Clear-Host
-    Write-Host "=== Claude 启动器 ===" -ForegroundColor Green
-    Write-Host ""
-    Show-SelectionSummary
-    Write-Host "选择账号:" -ForegroundColor Yellow
-    Write-Host ""
+    $lines = @()
+    $selectable = @()
+    $lines += @{ Text = "=== Claude 启动器 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += (Get-SelectionSummaryLines)
+    $lines += @{ Text = "选择账号:"; Fg = "Yellow" }
+    $lines += ""
 
     if ($sortedAccounts.Count -eq 0) {
-        Write-Host "  没有配置的账号" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "按回车键返回主菜单..." -ForegroundColor Yellow
+        $lines += @{ Text = "  没有配置的账号"; Fg = "Red" }
+        $lines += ""
+        $lines += @{ Text = "按回车键返回主菜单..."; Fg = "Yellow" }
+        Show-ScreenFrame -Lines $lines
         return
     }
 
@@ -2369,16 +2983,16 @@ function Show-AccountSelection {
         $account = $sortedAccounts[$i]
         $label = Get-AccountLabel -Account $account
         $modelCount = (Get-AccountModelsList -Account $account).Count
-        $text = "$label  ·  $modelCount 个模型"
-        if ($i -eq $selectedIndex) {
-            Write-Host "  $text" -ForegroundColor Green -BackgroundColor Black
-        } else {
-            Write-Host "  $text" -ForegroundColor White
-        }
+        $text = "  $label  ·  $modelCount 个模型"
+        $normal = @{ Text = $text; Fg = "White" }
+        $selected = @{ Text = $text; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($i -eq $selectedIndex) { $lines += $selected } else { $lines += $normal }
     }
 
-    Write-Host ""
-    Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+    $lines += ""
+    $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
+    Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $selectedIndex
 }
 
 function Show-DirectorySelection {
@@ -2389,38 +3003,38 @@ function Show-DirectorySelection {
         [array]$sortedProjects
     )
 
-    Clear-Host
-    Write-Host "=== Claude 启动器 ===" -ForegroundColor Green
-    Write-Host ""
-
-    Show-SelectionSummary -accountName $accountName -modelName $modelName
-
-    Write-Host "选择项目目录:" -ForegroundColor Yellow
-    Write-Host ""
+    $lines = @()
+    $selectable = @()
+    $lines += @{ Text = "=== Claude 启动器 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += (Get-SelectionSummaryLines -accountName $accountName -modelName $modelName)
+    $lines += @{ Text = "选择项目目录:"; Fg = "Yellow" }
+    $lines += ""
 
     if ($sortedProjects.Count -eq 0) {
-        Write-Host "  没有配置的目录" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "按回车键返回主菜单..." -ForegroundColor Yellow
+        $lines += @{ Text = "  没有配置的目录"; Fg = "Red" }
+        $lines += ""
+        $lines += @{ Text = "按回车键返回主菜单..."; Fg = "Yellow" }
+        Show-ScreenFrame -Lines $lines
         return
     }
 
     for ($i = 0; $i -lt $sortedProjects.Count; $i++) {
         $projectInfo = $sortedProjects[$i]
         $path = $projectInfo.path
-
-        if ($i -eq $selectedIndex) {
-            Write-Host "  $($i+1). $path" -ForegroundColor Green -BackgroundColor Black
-        } else {
-            Write-Host "  $($i+1). $path" -ForegroundColor White
-        }
+        $text = "  $($i+1). $path"
+        $normal = @{ Text = $text; Fg = "White" }
+        $selected = @{ Text = $text; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($i -eq $selectedIndex) { $lines += $selected } else { $lines += $normal }
     }
 
-    Write-Host ""
-    Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+    $lines += ""
+    $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
     if ($script:removedProjectsCount -gt 0) {
-        Write-Host "已清理 $($script:removedProjectsCount) 个无效目录" -ForegroundColor DarkGray
+        $lines += @{ Text = "已清理 $($script:removedProjectsCount) 个无效目录"; Fg = "DarkGray" }
     }
+    Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $selectedIndex
 }
 
 # 显示模型选择的函数（账号内按使用次数排序）
@@ -2431,35 +3045,35 @@ function Show-ModelSelection {
         [string]$accountName = ""
     )
 
-    Clear-Host
-    Write-Host "=== Claude 启动器 ===" -ForegroundColor Green
-    Write-Host ""
-
-    Show-SelectionSummary -accountName $accountName
-
-    Write-Host "选择模型:" -ForegroundColor Yellow
-    Write-Host ""
+    $lines = @()
+    $selectable = @()
+    $lines += @{ Text = "=== Claude 启动器 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += (Get-SelectionSummaryLines -accountName $accountName)
+    $lines += @{ Text = "选择模型:"; Fg = "Yellow" }
+    $lines += ""
 
     if ($sortedModels.Count -eq 0) {
-        Write-Host "  该账号没有配置的模型" -ForegroundColor Red
-        Write-Host ""
-        Write-Host "按回车键返回账号选择..." -ForegroundColor Yellow
+        $lines += @{ Text = "  该账号没有配置的模型"; Fg = "Red" }
+        $lines += ""
+        $lines += @{ Text = "按回车键返回账号选择..."; Fg = "Yellow" }
+        Show-ScreenFrame -Lines $lines
         return
     }
 
     for ($i = 0; $i -lt $sortedModels.Count; $i++) {
         $model = $sortedModels[$i]
         $displayText = Get-ModelLabel -Model $model
-
-        if ($i -eq $selectedIndex) {
-            Write-Host "  $displayText" -ForegroundColor Green -BackgroundColor Black
-        } else {
-            Write-Host "  $displayText" -ForegroundColor White
-        }
+        $text = "  $displayText"
+        $normal = @{ Text = $text; Fg = "White" }
+        $selected = @{ Text = $text; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($i -eq $selectedIndex) { $lines += $selected } else { $lines += $normal }
     }
 
-    Write-Host ""
-    Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+    $lines += ""
+    $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
+    Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $selectedIndex
 }
 
 function Show-PermissionSelection {
@@ -2470,58 +3084,59 @@ function Show-PermissionSelection {
         [string]$projectPath = ""
     )
 
-    Clear-Host
-    Write-Host "=== Claude 启动器 ===" -ForegroundColor Green
-    Write-Host ""
-
-    Show-SelectionSummary -accountName $accountName -modelName $modelName -projectPath $projectPath
-
-    Write-Host "选择权限模式:" -ForegroundColor Yellow
-    Write-Host ""
+    $lines = @()
+    $selectable = @()
+    $lines += @{ Text = "=== Claude 启动器 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += (Get-SelectionSummaryLines -accountName $accountName -modelName $modelName -projectPath $projectPath)
+    $lines += @{ Text = "选择权限模式:"; Fg = "Yellow" }
+    $lines += ""
 
     for ($i = 0; $i -lt $script:PermissionModes.Count; $i++) {
-        $line = $script:PermissionModes[$i].label
-        if ($i -eq $selectedIndex) {
-            Write-Host "  $line" -ForegroundColor Green -BackgroundColor Black
-        } else {
-            Write-Host "  $line" -ForegroundColor White
-        }
+        $text = "  $($script:PermissionModes[$i].label)"
+        $normal = @{ Text = $text; Fg = "White" }
+        $selected = @{ Text = $text; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $lines.Count; Text = $normal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($i -eq $selectedIndex) { $lines += $selected } else { $lines += $normal }
     }
 
-    Write-Host ""
-    Write-Host "使用方向键导航，回车选择，ESC取消，H获取帮助" -ForegroundColor Gray
+    $lines += ""
+    $lines += @{ Text = "使用方向键导航，回车选择，ESC取消，H获取帮助"; Fg = "Gray" }
+    Show-ScreenFrame -Lines $lines -Selectable $selectable -SelectedIndex $selectedIndex
 }
 
 # 显示帮助信息的函数
 function Show-Help {
-    Clear-Host
-    Write-Host "=== 帮助信息 ===" -ForegroundColor Green
-    Write-Host ""
-    Write-Host "Claude 启动器使用说明:" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "控制键:" -ForegroundColor White
-    Write-Host "  方向键     - 导航菜单选项" -ForegroundColor White
-    Write-Host "  回车键     - 选择当前选项 (使用次数+1)" -ForegroundColor White
-    Write-Host "  ESC键      - 取消/返回上一级 (使用次数-1)" -ForegroundColor White
-    Write-Host "  H键        - 显示此帮助" -ForegroundColor White
-    Write-Host ""
-    Write-Host "功能:" -ForegroundColor White
-    Write-Host "  - 四步启动：账号 → 模型 → 项目目录 → 权限模式" -ForegroundColor White
-    Write-Host "  - 账号级 settings + modelPicker 列出该账号支持的模型（会话中 /model 可切换）" -ForegroundColor White
-    Write-Host "  - 按使用次数智能排序（账号、模型、项目）" -ForegroundColor White
-    Write-Host "  - 账号/模型管理与项目目录管理" -ForegroundColor White
-    Write-Host "  - 权限模式六选一（default/acceptEdits/plan/auto/bypassPermissions/dontAsk）" -ForegroundColor White
-    Write-Host "  - 继续上次会话（账号+模型+项目+权限，一键 -c 续接）" -ForegroundColor White
-    Write-Host "  - 自动配置保存/加载；CLAUDE_PROFILE 标记当前账号/模型" -ForegroundColor White
-    Write-Host ""
-    Write-Host "配置文件位置:" -ForegroundColor Cyan
-    Write-Host "  $configPath" -ForegroundColor White
-    Write-Host ""
-    Write-Host "按任意键返回..." -ForegroundColor Yellow
+    $lines = @()
+    $lines += @{ Text = "=== 帮助信息 ==="; Fg = "Green" }
+    $lines += ""
+    $lines += @{ Text = "Claude 启动器使用说明:"; Fg = "Yellow" }
+    $lines += ""
+    $lines += @{ Text = "控制键:"; Fg = "White" }
+    $lines += @{ Text = "  方向键     - 导航菜单选项"; Fg = "White" }
+    $lines += @{ Text = "  回车键     - 选择当前选项 (使用次数+1)"; Fg = "White" }
+    $lines += @{ Text = "  ESC键      - 取消/返回上一级 (使用次数-1)"; Fg = "White" }
+    $lines += @{ Text = "  H键        - 显示此帮助"; Fg = "White" }
+    $lines += ""
+    $lines += @{ Text = "功能:"; Fg = "White" }
+    $lines += @{ Text = "  - 四步启动：账号 → 模型 → 项目目录 → 权限模式"; Fg = "White" }
+    $lines += @{ Text = "  - 账号级 settings + modelPicker 列出该账号支持的模型（会话中 /model 可切换）"; Fg = "White" }
+    $lines += @{ Text = "  - 按使用次数智能排序（账号、模型、项目）"; Fg = "White" }
+    $lines += @{ Text = "  - 账号/模型管理与项目目录管理"; Fg = "White" }
+    $lines += @{ Text = "  - 权限模式六选一（default/acceptEdits/plan/auto/bypassPermissions/dontAsk）"; Fg = "White" }
+    $lines += @{ Text = "  - 继续上次会话（账号+模型+项目+权限，一键 -c 续接）"; Fg = "White" }
+    $lines += @{ Text = "  - 自动配置保存/加载；CLAUDE_PROFILE 标记当前账号/模型"; Fg = "White" }
+    $lines += ""
+    $lines += @{ Text = "配置文件位置:"; Fg = "Cyan" }
+    $lines += @{ Text = "  $configPath"; Fg = "White" }
+    $lines += ""
+    $lines += @{ Text = "按任意键返回..."; Fg = "Yellow" }
+    Show-ScreenFrame -Lines $lines
     $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
 }
 
 function Wait-KeyPress {
+    $script:ScreenState = $null
     Write-Host ""
     Write-Host "按任意键继续..." -ForegroundColor Yellow
     $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
@@ -2536,20 +3151,23 @@ function Confirm-YesNoMenu {
     )
     $idx = 0
     while ($true) {
-        Clear-Host
-        Write-Host "=== $Title ===" -ForegroundColor Red
-        Write-Host ""
-        foreach ($l in $Lines) { Write-Host $l -ForegroundColor White }
-        Write-Host ""
-        if ($idx -eq 0) {
-            Write-Host "  $YesLabel" -ForegroundColor Red -BackgroundColor Black
-            Write-Host "  $NoLabel" -ForegroundColor White
-        } else {
-            Write-Host "  $YesLabel" -ForegroundColor Red
-            Write-Host "  $NoLabel" -ForegroundColor Green -BackgroundColor Black
-        }
-        Write-Host ""
-        Write-Host "使用方向键导航，回车选择" -ForegroundColor Gray
+        $frameLines = @()
+        $selectable = @()
+        $frameLines += @{ Text = "=== $Title ==="; Fg = "Red" }
+        $frameLines += ""
+        foreach ($l in $Lines) { $frameLines += @{ Text = $l; Fg = "White" } }
+        $frameLines += ""
+        $yesNormal = @{ Text = "  $YesLabel"; Fg = "Red" }
+        $yesSelected = @{ Text = "  $YesLabel"; Fg = "Red"; Bg = "Black" }
+        $noNormal = @{ Text = "  $NoLabel"; Fg = "White" }
+        $noSelected = @{ Text = "  $NoLabel"; Fg = "Green"; Bg = "Black" }
+        $selectable += @{ Row = $frameLines.Count; Text = $yesNormal.Text; NormalFg = "Red"; NormalBg = $null; SelectedFg = "Red"; SelectedBg = "Black" }
+        if ($idx -eq 0) { $frameLines += $yesSelected } else { $frameLines += $yesNormal }
+        $selectable += @{ Row = $frameLines.Count; Text = $noNormal.Text; NormalFg = "White"; NormalBg = $null; SelectedFg = "Green"; SelectedBg = "Black" }
+        if ($idx -eq 1) { $frameLines += $noSelected } else { $frameLines += $noNormal }
+        $frameLines += ""
+        $frameLines += @{ Text = "使用方向键导航，回车选择"; Fg = "Gray" }
+        Show-ScreenFrame -Lines $frameLines -Selectable $selectable -SelectedIndex $idx
         $newIdx, $selected = Read-KeyInput -selectedIndex $idx -maxIndex 1
         if ($selected) {
             if ($newIdx -eq -1) { return $false }
@@ -3304,64 +3922,48 @@ function Remove-ProjectDirectory {
         Write-Host ""
         Write-Host "使用方向键导航，回车选择，ESC取消" -ForegroundColor Gray
 
-        $selectedIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex $maxIndex
+        $newProjectIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex $maxIndex
+        if (-not $selected) { $selectedIndex = $newProjectIndex; continue }
+        if ($newProjectIndex -eq -1) { # ESC
+            return
+        }
+        if ($newProjectIndex -eq -2) { # H - 显示帮助后回到本页
+            Show-Help
+            continue
+        }
+        $selectedIndex = $newProjectIndex
 
         if ($selected) {
-            if ($selectedIndex -eq -1) { # ESC
-                return
-            }
-            if ($selectedIndex -eq -2) { # H - 显示帮助后回到本页（避免 -2 穿透为倒数第二项）
-                Show-Help
-                continue
-            }
-
-            # 确认移除（使用循环顶部已读取的 $config，避免索引错位）
+            # 确认移除（复用 Confirm-YesNoMenu：修复原手写确认框不重绘选中高亮的问题）
             $p = $config.projects[$selectedIndex]
             $removedPath = if ($p -is [string]) { $p } else { $p.path }
+            $confirmLines = @(
+                "你确定要移除以下目录吗:",
+                "",
+                "  $removedPath",
+                "",
+                "此操作无法撤销。"
+            )
+            if (-not (Confirm-YesNoMenu -Title "确认移除" -Lines $confirmLines -YesLabel "是，移除它" -NoLabel "否，取消")) {
+                return
+            }
 
-            Clear-Host
-            Write-Host "=== 确认移除 ===" -ForegroundColor Red
-            Write-Host ""
-            Write-Host "你确定要移除以下目录吗:" -ForegroundColor Yellow
-            Write-Host ""
-            Write-Host "  $removedPath" -ForegroundColor Red
-            Write-Host ""
-            Write-Host "此操作无法撤销。" -ForegroundColor Yellow
-            Write-Host ""
-            Write-Host "  是，移除它" -ForegroundColor Red
-            Write-Host "  否，取消" -ForegroundColor White
-            Write-Host ""
-            Write-Host "使用方向键导航，回车选择" -ForegroundColor Gray
-
-            $confirmIndex = 0
-            $confirmSelected = $false
-
-            while (-not $confirmSelected) {
-                $confirmIndex, $confirmSelected = Read-KeyInput -selectedIndex $confirmIndex -maxIndex 1
-
-                if ($confirmSelected) {
-                    if ($confirmIndex -eq 0) { # 是
-                        $config = Get-Config
-                        $newProjects = @()
-                        foreach ($p in $config.projects) {
-                            $path = if ($p -is [string]) { $p } else { $p.path }
-                            if ($path -ne $removedPath) {
-                                $newProjects += $p
-                            }
-                        }
-                        $config.projects = $newProjects
-                        Save-Config $config
-                        Clear-Host
-                        Write-Host "目录移除成功!" -ForegroundColor Green
-                        Write-Host ""
-                        Write-Host "按任意键继续..." -ForegroundColor Yellow
-                        $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-                        return
-                    } else { # 否
-                        return
-                    }
+            $config = Get-Config
+            $newProjects = @()
+            foreach ($p in $config.projects) {
+                $path = if ($p -is [string]) { $p } else { $p.path }
+                if ($path -ne $removedPath) {
+                    $newProjects += $p
                 }
             }
+            $config.projects = $newProjects
+            Save-Config $config
+            Clear-Host
+            Write-Host "目录移除成功!" -ForegroundColor Green
+            Write-Host ""
+            Write-Host "按任意键继续..." -ForegroundColor Yellow
+            $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+            return
         }
     }
 }
@@ -3570,9 +4172,10 @@ function Start-Claude {
 
     # 启动结果上报（语句级变量，不捕获输出）：Invoke-DirectLaunch 据此决定是否计入直启成功
     $script:LaunchSucceeded = $false
+    $script:LastLaunchSaved = $false
 
     # 检查项目目录是否存在
-    if (-not (Test-Path -LiteralPath $ProjectPath -PathType Container)) {
+    if (-not [System.IO.Directory]::Exists($ProjectPath)) {
         Write-Host "项目目录不存在!" -ForegroundColor Red
         Start-Sleep -Seconds 2
         return
@@ -3581,7 +4184,7 @@ function Start-Claude {
     # 检查账号 settings 文件是否存在
     $configFile = [string](Get-ObjectProperty -Object $Account -Name 'configFile')
     $fullConfigPath = if ($configFile) { Join-Path $CONFIG_DIR $configFile } else { "" }
-    if ([string]::IsNullOrWhiteSpace($configFile) -or -not (Test-Path -LiteralPath $fullConfigPath -PathType Leaf)) {
+    if ([string]::IsNullOrWhiteSpace($configFile) -or -not [System.IO.File]::Exists($fullConfigPath)) {
         Write-Host "账号配置文件不存在: $fullConfigPath" -ForegroundColor Red
         Write-Host "请确保账号 settings 文件已正确创建。" -ForegroundColor Yellow
         Start-Sleep -Seconds 2
@@ -3626,7 +4229,8 @@ function Start-Claude {
         $actualModel = Get-ModelActualId -Model $Model
 
         # 记录本次启动参数（主菜单「继续上次会话」的数据源；预检全部通过后写入）
-        $llConfig = Get-Config
+        # 复用工作缓存：与 Main/直启的待落盘 usage 计数合并为单次整份保存
+        $llConfig = Get-WorkingConfig
         if ($llConfig -and $accountName -and $modelId) {
             $ll = @{
                 accountName = $accountName
@@ -3637,8 +4241,9 @@ function Start-Claude {
                 permissionMode = $PermissionMode
                 timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
             }
-            $llConfig | Add-Member -MemberType NoteProperty -Name "lastLaunch" -Value $ll -Force
-            Save-Config $llConfig
+            Set-ObjectProperty -Object $llConfig -Name 'lastLaunch' -Value $ll
+            Save-WorkingConfig $llConfig
+            $script:LastLaunchSaved = [bool]$script:LastSaveSucceeded
         }
 
         # 使用本地安装的 Claude 命令启动（在当前窗口）：--settings 有效配置 + --model 实际模型
@@ -3654,6 +4259,7 @@ function Start-Claude {
         # 控制台 stdout（TTY）。stdout 一旦变成管道（| Out-Host 或 $x = 捕获），claude
         # 会判定非交互环境切入 --print 模式，无 prompt 时报 "Input must be provided..."
         # 瞬间退出（2026-10-28 录屏复盘，详见 tests 回归用例）
+        Restore-ScreenEncoding
         & claude @claudeArgs
         $script:LaunchSucceeded = $true
 
@@ -3662,7 +4268,7 @@ function Start-Claude {
         Start-Sleep -Seconds 2
         return
     } finally {
-        if ($effectiveSettingsPath -and (Test-Path -LiteralPath $effectiveSettingsPath)) {
+        if ($effectiveSettingsPath -and [System.IO.File]::Exists($effectiveSettingsPath)) {
             Remove-Item -LiteralPath $effectiveSettingsPath -Force -ErrorAction SilentlyContinue
         }
     }
@@ -3677,7 +4283,7 @@ function Invoke-DirectLaunch {
         Write-Host $script:StartupNotice -ForegroundColor Yellow
         $script:StartupNotice = $null
     }
-    $config = Get-Config
+    $config = Get-WorkingConfig
     $dl = $script:DirectLaunchArgs
 
     # 解析账号与模型：显式指定 → 校验存在/唯一；未提供 → 默认值；失败 → 回退主菜单
@@ -3695,7 +4301,7 @@ function Invoke-DirectLaunch {
     # 解析项目目录：显式指定 → 校验存在；未提供 → 使用次数最高的有效项目
     $projectPath = $null
     if ($dl.project) {
-        if (Test-Path -LiteralPath $dl.project -PathType Container) {
+        if ([System.IO.Directory]::Exists($dl.project)) {
             $projectPath = $dl.project
         } else {
             Write-Host "项目目录不存在: $($dl.project)" -ForegroundColor Red
@@ -3726,20 +4332,29 @@ function Invoke-DirectLaunch {
         $mode = $script:PermissionModes[(ConvertTo-PermissionModeIndex -DefaultPermission $config.defaultPermission)].mode
     }
 
-    # usage 计数 +1 并启动
-    Update-AccountUsage -AccountName $accountName -delta 1
-    Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta 1
-    Update-ProjectUsage -projectPath $projectPath -delta 1
+    # usage 计数 +1 并启动：三处计数合并、随 Start-Claude 的 lastLaunch 一次落盘
+    Update-AccountUsage -AccountName $accountName -delta 1 -NoSave
+    Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta 1 -NoSave
+    Update-ProjectUsage -projectPath $projectPath -delta 1 -NoSave
     Write-Host "直启: $accountName / $modelId @ $projectPath ($mode)"
     Start-Claude -Account $account -Model $modelEntry -ProjectPath $projectPath -PermissionMode $mode
     if ($script:LaunchSucceeded) {
+        # 极端情况下（如磁盘写失败）lastLaunch 未落盘：用同一内存对象补写，避免重载旧盘配置丢计数
+        if (-not $script:LastLaunchSaved) { Save-WorkingConfig $config }
         $script:DirectLaunchLaunched = $true
     } else {
         # 晚期预检失败（账号 settings 缺失 / claude 不可用 / 切目录失败等）：
         # 回滚使用计数并保持 DirectLaunchLaunched=$false，由入口回退主菜单
-        Update-AccountUsage -AccountName $accountName -delta -1
-        Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta -1
-        Update-ProjectUsage -projectPath $projectPath -delta -1
+        Update-AccountUsage -AccountName $accountName -delta -1 -NoSave
+        Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta -1 -NoSave
+        Update-ProjectUsage -projectPath $projectPath -delta -1 -NoSave
+        # 若预检未写盘则磁盘本就未变，无需回写；仅当 lastLaunch 已写入后调用失败才需要覆盖保存
+        if ($script:LastLaunchSaved) {
+            Save-WorkingConfig $config
+        } else {
+            # lastLaunch 保存失败时内存对象可能残留 lastLaunch，但磁盘没有：清除以保持二者一致
+            Remove-ObjectProperty -Object $config -Name 'lastLaunch'
+        }
     }
     return
 }
@@ -3757,6 +4372,7 @@ $script:DeprecatedEnvValues = @(
 
 # 环境体检：claude 版本比较、settings 废弃键扫描、登录状态检测
 function Invoke-EnvironmentCheck {
+    Restore-ScreenEncoding
     Clear-Host
     Write-Host "=== 环境体检 ===" -ForegroundColor Green
     Write-Host ""
@@ -3863,7 +4479,7 @@ function Main {
         $menuItems = @("使用 Claude")
         $continueIndex = -1
         $invalidLastLaunch = $false
-        $config = Get-Config
+        $config = Get-WorkingConfig
         if ($config.lastLaunch) {
             $ll = $config.lastLaunch
             $llAccountName = [string](Get-ObjectProperty -Object $ll -Name 'accountName')
@@ -3873,14 +4489,14 @@ function Main {
             $llConfigFile = if ($llAccount) { [string](Get-ObjectProperty -Object $llAccount -Name 'configFile') } else { "" }
             $llSettingsFile = if ($llConfigFile) { Join-Path $CONFIG_DIR $llConfigFile } else { $null }
             $llProjectPath = [string](Get-ObjectProperty -Object $ll -Name 'projectPath')
-            $llValid = $llAccount -and $llModel -and $llSettingsFile -and (Test-Path -LiteralPath $llSettingsFile -PathType Leaf) -and $llProjectPath -and (Test-Path -LiteralPath $llProjectPath -PathType Container)
+            $llValid = $llAccount -and $llModel -and $llSettingsFile -and [System.IO.File]::Exists($llSettingsFile) -and $llProjectPath -and [System.IO.Directory]::Exists($llProjectPath)
             if ($llValid) {
                 $menuItems += "继续上次会话"
                 $continueIndex = 1
             } else {
                 # 失效清除：提示并移除该字段
                 $config.PSObject.Properties.Remove('lastLaunch')
-                Save-Config $config
+                Save-WorkingConfig $config
                 $invalidLastLaunch = $true
             }
         }
@@ -3909,20 +4525,21 @@ function Main {
             }
             Show-MenuWithSelection -title "主菜单" -items $menuItems -selectedIndex $selectedIndex -footer $menuFooter
 
-            $selectedIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex $maxIndex
+            $newIndex, $selected = Read-KeyInput -selectedIndex $selectedIndex -maxIndex $maxIndex
+            if (-not $selected) { $selectedIndex = $newIndex; continue }
+            if ($newIndex -eq -1) { # ESC - 保持当前选中项
+                continue
+            }
+            if ($newIndex -eq -2) { # H
+                Show-Help
+                continue
+            }
+            $selectedIndex = $newIndex
 
             if ($selected) {
-                if ($selectedIndex -eq -1) { # ESC
-                    continue
-                }
-                if ($selectedIndex -eq -2) { # H
-                    Show-Help
-                    continue
-                }
-
                 if ($selectedIndex -eq 0) {
                     # 使用 Claude
-                    $config = Get-Config
+                    $config = Get-WorkingConfig
 
                     if ($config.projects.Count -eq 0) {
                         Clear-Host
@@ -3950,22 +4567,23 @@ function Main {
                             break accountLoop
                         }
 
-                        $accountIndex, $accountSelected = Read-KeyInput -selectedIndex $accountIndex -maxIndex $accountMax
+                        $newAccountIndex, $accountSelected = Read-KeyInput -selectedIndex $accountIndex -maxIndex $accountMax
+                        if (-not $accountSelected) { $accountIndex = $newAccountIndex; continue accountLoop }
+                        if ($newAccountIndex -eq -2) { # H - 显示帮助后回到本页
+                            Show-Help
+                            continue accountLoop
+                        }
+                        if ($newAccountIndex -eq -1) { # ESC - 返回主菜单
+                            break accountLoop
+                        }
+                        $accountIndex = $newAccountIndex
 
                         if ($accountSelected) {
-                            if ($accountIndex -eq -2) { # H - 显示帮助后回到本页
-                                Show-Help
-                                continue accountLoop
-                            }
-                            if ($accountIndex -eq -1) { # ESC - 返回主菜单
-                                break accountLoop
-                            }
-
                             $selectedAccount = $sortedAccounts[$accountIndex]
                             $accountName = [string](Get-ObjectProperty -Object $selectedAccount -Name 'name')
 
-                            # 增加账号使用次数
-                            Update-AccountUsage -AccountName $accountName -delta 1
+                            # 增加账号使用次数（延后到启动时与 lastLaunch 合并单次写盘）
+                            Update-AccountUsage -AccountName $accountName -delta 1 -NoSave
                             $currentAccountName = $accountName
 
                             # 重新获取排序后的账号与模型列表
@@ -3984,29 +4602,30 @@ function Main {
                                     break accountLoop
                                 }
 
-                                $modelIndex, $modelSelected = Read-KeyInput -selectedIndex $modelIndex -maxIndex $modelMax
+                                $newModelIndex, $modelSelected = Read-KeyInput -selectedIndex $modelIndex -maxIndex $modelMax
+                                if (-not $modelSelected) { $modelIndex = $newModelIndex; continue modelLoop }
+                                if ($newModelIndex -eq -2) { # H - 显示帮助后回到本页
+                                    Show-Help
+                                    continue modelLoop
+                                }
+                                if ($newModelIndex -eq -1) { # ESC - 返回账号选择
+                                    # 减少账号使用次数
+                                    if ($currentAccountName) { Update-AccountUsage -AccountName $currentAccountName -delta -1 }
+                                    # 重新获取排序后的账号列表并查找当前账号的索引
+                                    $sortedAccounts = Get-SortedAccounts
+                                    $accountIndex = 0
+                                    for ($i = 0; $i -lt $sortedAccounts.Count; $i++) {
+                                        if ([string](Get-ObjectProperty -Object $sortedAccounts[$i] -Name 'name') -ieq $currentAccountName) {
+                                            $accountIndex = $i
+                                            break
+                                        }
+                                    }
+                                    $modelIndex = 0
+                                    break modelLoop
+                                }
 
                                 if ($modelSelected) {
-                                    if ($modelIndex -eq -2) { # H - 显示帮助后回到本页
-                                        Show-Help
-                                        continue modelLoop
-                                    }
-                                    if ($modelIndex -eq -1) { # ESC - 返回账号选择
-                                        # 减少账号使用次数
-                                        if ($currentAccountName) { Update-AccountUsage -AccountName $currentAccountName -delta -1 }
-                                        # 重新获取排序后的账号列表并查找当前账号的索引
-                                        $sortedAccounts = Get-SortedAccounts
-                                        $accountIndex = 0
-                                        for ($i = 0; $i -lt $sortedAccounts.Count; $i++) {
-                                            if ([string](Get-ObjectProperty -Object $sortedAccounts[$i] -Name 'name') -ieq $currentAccountName) {
-                                                $accountIndex = $i
-                                                break
-                                            }
-                                        }
-                                        $modelIndex = 0
-                                        break modelLoop
-                                    }
-
+                                    $modelIndex = $newModelIndex
                                     # 获取选中的模型信息
                                     $selectedModel = $sortedModels[$modelIndex]
                                     $modelId = [string](Get-ObjectProperty -Object $selectedModel -Name 'id')
@@ -4014,7 +4633,7 @@ function Main {
                                     if ([string]::IsNullOrWhiteSpace($modelName)) { $modelName = $modelId }
 
                                     # 增加模型使用次数
-                                    Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta 1
+                                    Update-ModelUsage -AccountName $accountName -ModelId $modelId -delta 1 -NoSave
                                     $currentModelId = $modelId
                                     $sortedModels = Get-SortedModels -AccountName $accountName
 
@@ -4034,67 +4653,83 @@ function Main {
                                             break accountLoop
                                         }
 
-                                        $dirIndex, $dirSelected = Read-KeyInput -selectedIndex $dirIndex -maxIndex $dirMax
+                                        $newDirIndex, $dirSelected = Read-KeyInput -selectedIndex $dirIndex -maxIndex $dirMax
+                                        if (-not $dirSelected) { $dirIndex = $newDirIndex; continue dirLoop }
+                                        if ($newDirIndex -eq -2) { # H - 显示帮助后回到本页
+                                            Show-Help
+                                            continue dirLoop
+                                        }
+                                        if ($newDirIndex -eq -1) { # ESC - 返回模型选择
+                                            # 减少模型使用次数
+                                            if ($currentModelId) { Update-ModelUsage -AccountName $accountName -ModelId $currentModelId -delta -1 }
+                                            # 重新获取排序后的模型列表并查找当前模型的索引
+                                            $sortedModels = Get-SortedModels -AccountName $accountName
+                                            $modelIndex = 0
+                                            for ($i = 0; $i -lt $sortedModels.Count; $i++) {
+                                                if ([string](Get-ObjectProperty -Object $sortedModels[$i] -Name 'id') -ieq $currentModelId) {
+                                                    $modelIndex = $i
+                                                    break
+                                                }
+                                            }
+                                            $dirIndex = 0
+                                            break dirLoop
+                                        }
 
                                         if ($dirSelected) {
-                                            if ($dirIndex -eq -2) { # H - 显示帮助后回到本页
-                                                Show-Help
-                                                continue dirLoop
-                                            }
-                                            if ($dirIndex -eq -1) { # ESC - 返回模型选择
-                                                # 减少模型使用次数
-                                                if ($currentModelId) { Update-ModelUsage -AccountName $accountName -ModelId $currentModelId -delta -1 }
-                                                # 重新获取排序后的模型列表并查找当前模型的索引
-                                                $sortedModels = Get-SortedModels -AccountName $accountName
-                                                $modelIndex = 0
-                                                for ($i = 0; $i -lt $sortedModels.Count; $i++) {
-                                                    if ([string](Get-ObjectProperty -Object $sortedModels[$i] -Name 'id') -ieq $currentModelId) {
-                                                        $modelIndex = $i
-                                                        break
-                                                    }
-                                                }
-                                                $dirIndex = 0
-                                                break dirLoop
-                                            }
-
+                                            $dirIndex = $newDirIndex
                                             # 获取选中的项目信息
                                             $selectedProjectInfo = $sortedProjects[$dirIndex]
                                             $selectedProjectPath = $selectedProjectInfo.path
 
                                             # 增加项目使用次数
-                                            Update-ProjectUsage -projectPath $selectedProjectPath -delta 1
+                                            Update-ProjectUsage -projectPath $selectedProjectPath -delta 1 -NoSave
                                             $currentProjectPath = $selectedProjectPath
                                             $sortedProjects = Get-SortedProjects
 
                                             # 第四步：选择权限模式
-                                            $config = Get-Config
+                                            $config = Get-WorkingConfig
                                             $permIndex = ConvertTo-PermissionModeIndex -DefaultPermission $config.defaultPermission
                                             $permMax = $script:PermissionModes.Count - 1
 
                                             :permLoop while ($true) {
                                                 Show-PermissionSelection -selectedIndex $permIndex -accountName $accountName -modelName $modelName -projectPath $selectedProjectPath
 
-                                                $permIndex, $permSelected = Read-KeyInput -selectedIndex $permIndex -maxIndex $permMax
+                                                $newPermIndex, $permSelected = Read-KeyInput -selectedIndex $permIndex -maxIndex $permMax
+                                                if (-not $permSelected) { $permIndex = $newPermIndex; continue permLoop }
+                                                if ($newPermIndex -eq -2) { # H - 显示帮助后回到本页
+                                                    Show-Help
+                                                    continue permLoop
+                                                }
+                                                if ($newPermIndex -eq -1) { # ESC - 返回项目选择
+                                                    # 减少项目使用次数，并刷新排序列表/重新定位当前项目（否则高亮会指向另一项）
+                                                    if ($currentProjectPath) {
+                                                        Update-ProjectUsage -projectPath $currentProjectPath -delta -1
+                                                        $sortedProjects = Get-SortedProjects
+                                                        $dirIndex = 0
+                                                        for ($i = 0; $i -lt $sortedProjects.Count; $i++) {
+                                                            if ([string]$sortedProjects[$i].path -eq $currentProjectPath) {
+                                                                $dirIndex = $i
+                                                                break
+                                                            }
+                                                        }
+                                                        $dirMax = $sortedProjects.Count - 1
+                                                        $currentProjectPath = $null
+                                                    }
+                                                    $permIndex = ConvertTo-PermissionModeIndex -DefaultPermission $config.defaultPermission
+                                                    break permLoop
+                                                }
 
                                                 if ($permSelected) {
-                                                    if ($permIndex -eq -2) { # H - 显示帮助后回到本页
-                                                        Show-Help
-                                                        continue permLoop
-                                                    }
-                                                    if ($permIndex -eq -1) { # ESC - 返回项目选择
-                                                        # 减少项目使用次数
-                                                        if ($currentProjectPath) { Update-ProjectUsage -projectPath $currentProjectPath -delta -1 }
-                                                        $permIndex = ConvertTo-PermissionModeIndex -DefaultPermission $config.defaultPermission
-                                                        break permLoop
-                                                    }
-
+                                                    $permIndex = $newPermIndex
                                                     $selectedMode = $script:PermissionModes[$permIndex].mode
 
-                                                    # 重新读取账号/模型对象（确保最新字段）后启动 Claude（记录 lastLaunch）
-                                                    $launchConfig = Get-Config
+                                                    # 复用工作缓存（含待落盘 usage 计数）读取最新账号/模型后启动
+                                                    $launchConfig = Get-WorkingConfig
                                                     $launchAccount = Find-Account -Config $launchConfig -AccountName $accountName
                                                     $launchModel = if ($launchAccount) { Find-ModelInAccount -Account $launchAccount -ModelId $modelId } else { $null }
                                                     if (-not $launchAccount -or -not $launchModel) {
+                                                        # 与历史行为一致：已选中的使用计数仍然落盘
+                                                        Save-WorkingConfig $launchConfig
                                                         Clear-Host
                                                         Write-Host "账号或模型已不存在，无法启动。" -ForegroundColor Red
                                                         Write-Host ""
@@ -4104,6 +4739,8 @@ function Main {
                                                     }
 
                                                     Start-Claude -Account $launchAccount -Model $launchModel -ProjectPath $selectedProjectPath -PermissionMode $selectedMode
+                                                    # 预检提前失败/首次写盘失败时用同一内存对象补写 usage 与 lastLaunch，避免重载旧盘丢计数
+                                                    if (-not $script:LastLaunchSaved) { Save-WorkingConfig $launchConfig }
 
                                                     # Claude 退出后返回主菜单
                                                     Clear-Host
@@ -4123,7 +4760,7 @@ function Main {
                 }
                 elseif ($continueIndex -ge 0 -and $selectedIndex -eq $continueIndex) {
                     # 继续上次会话：按 lastLaunch.accountName + modelId 解析目标，以 -c 续接，usage 计数同步 +1
-                    $config = Get-Config
+                    $config = Get-WorkingConfig
                     $ll = $config.lastLaunch
                     if ($ll) {
                         $llAccountName = [string](Get-ObjectProperty -Object $ll -Name 'accountName')
@@ -4143,11 +4780,12 @@ function Main {
                         }
 
                         if ($llAccount -and $llModel) {
-                            Update-AccountUsage -AccountName $llAccountName -delta 1
-                            Update-ModelUsage -AccountName $llAccountName -ModelId $llModelId -delta 1
-                            Update-ProjectUsage -projectPath $llProjectPath -delta 1
+                            Update-AccountUsage -AccountName $llAccountName -delta 1 -NoSave
+                            Update-ModelUsage -AccountName $llAccountName -ModelId $llModelId -delta 1 -NoSave
+                            Update-ProjectUsage -projectPath $llProjectPath -delta 1 -NoSave
 
                             Start-Claude -Account $llAccount -Model $llModel -ProjectPath $llProjectPath -PermissionMode $llMode -Continue
+                            if (-not $script:LastLaunchSaved) { Save-WorkingConfig $config }
 
                             Clear-Host
                             Write-Host "Claude 已退出。" -ForegroundColor Yellow
@@ -4156,7 +4794,7 @@ function Main {
                             $null = $host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
                         } else {
                             Remove-ObjectProperty -Object $config -Name 'lastLaunch'
-                            Save-Config $config
+                            Save-WorkingConfig $config
                             Clear-Host
                             Write-Host "上次会话引用的账号或模型已不存在，已清除续接记录。" -ForegroundColor Yellow
                             Write-Host ""
@@ -4176,6 +4814,7 @@ function Main {
                         "环境体检" { Invoke-EnvironmentCheck }
                         "移除项目目录" { Remove-ProjectDirectory }
                         "退出" {
+                            Restore-ScreenEncoding
                             Clear-Host
                             Write-Host "再见!" -ForegroundColor Green
                             exit
@@ -4187,6 +4826,8 @@ function Main {
         }
     }
 } catch {
+    Clear-ScreenState
+    Restore-ScreenEncoding
     Clear-Host
     Write-Host "发生错误: $_" -ForegroundColor Red
     Write-Host ""
@@ -4198,13 +4839,18 @@ function Main {
 # dot-source 守卫：仅当脚本被直接运行时执行 Bootstrap + Main；
 # dot-source（. .\cboot.ps1）只加载函数与当前作用域常量，零输出零交互，可重复加载
 if ($MyInvocation.InvocationName -ne '.') {
-    Bootstrap | Out-Null
-    if ($script:DirectLaunchArgs) {
-        # 必须语句级调用（结果经 $script:DirectLaunchLaunched 上报）：赋值/if 条件捕获会把
-        # Start-Claude 内 & claude 的 stdout 重定向进管道，claude 检测到 stdout 非 TTY 后
-        # 切入 --print 模式，无 prompt 时报错瞬间退出
-        Invoke-DirectLaunch
-        if (-not $script:DirectLaunchLaunched) { Main }
+    try {
+        Bootstrap | Out-Null
+        if ($script:DirectLaunchArgs) {
+            # 必须语句级调用（结果经 $script:DirectLaunchLaunched 上报）：赋值/if 条件捕获会把
+            # Start-Claude 内 & claude 的 stdout 重定向进管道，claude 检测到 stdout 非 TTY 后
+            # 切入 --print 模式，无 prompt 时报错瞬间退出
+            Invoke-DirectLaunch
+            if (-not $script:DirectLaunchLaunched) { Main }
+        }
+        else { Main }
+    } finally {
+        Clear-ScreenState
+        Restore-ScreenEncoding
     }
-    else { Main }
 }

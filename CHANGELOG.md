@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.1] - 2026-12-21
+
+### Changed
+
+- **性能：配置读写工作缓存 + 合并落盘** — 新增按 `configPath + 文件戳(LastWriteTimeUtc/Length)` 失效的工作缓存 `Get-WorkingConfig`/`Save-WorkingConfig`；`Main` 与 `Invoke-DirectLaunch` 的账号/模型/项目 usage 更新改为先内存累加（`Update-*Usage -NoSave`），与 `lastLaunch` 在启动时一次写盘；`Bootstrap` 仅在确有字段补全/归一化时写盘，已规范配置启动不再重写整份 JSON；ESC 回滚与直启失败回滚保持原有持久化语义
+- **性能：`Format-Json` 线性化** — 用 `StringBuilder` + 缩进表 + 单次行分割替代 `$result +=` 的 O(n²) 拼接与逐行正则；6KB 配置约 2.3ms → 0.6ms，577KB 大配置约 1089ms → 44ms（输出逐字节一致）
+- **性能：交互菜单渲染引擎** — 新增 ANSI/VT 单次整屏绘制（支持时）与方向键增量重绘（仅重写旧/新选中两行，稳态约 0.18–0.25ms/次，约 60×）；`Read-KeyInput` 在快速控制台模式下用 `[Console]::ReadKey` 并在内部处理方向键；提供无 VT 控制台 API 路径与重定向/超宽/超高时旧 `Write-Host` 完整回退；输出期间临时切 UTF-8 防 emoji/生僻字变问号，启动子进程/退出前恢复；ANSI 颜色映射与 `Write-Host` 对齐（92/97/93/37/90/96 与 40）
+- **性能：其它热路径** — 目录/文件存在性检查由 `Test-Path` 改为 `[System.IO.Directory]::Exists`/`[System.IO.File]::Exists`（PS7 下 `Get-SortedProjects` 约 28ms → 0.3ms）；`Get-Config`/`Save-Config`/effective settings 读写改用 `[System.IO.File]`；`Write-EffectiveSettingsFile` 压缩输出并改用 `Directory.EnumerateFiles` 清扫 >24h 临时文件
+- **测试** — Pester 84 → 95 用例：工作缓存命中/文件戳失效/路径隔离、`-NoSave` 批量落盘、`Bootstrap` 无变更不写盘与缺失字段写盘、临时 settings 清理、屏幕行归一化/ANSI 前缀/摘要截断
+
+### Fixed
+
+- **主菜单与四级选择循环 H 键索引污染** — 原 `$index, $selected = Read-KeyInput` 直接把 `-2`（H）写回选中索引，导致高亮丢失、后续方向键/回车错位；现统一用 `$new*Index` 临时变量，H 后保持当前选中项并显示帮助（同样修复「移除项目目录」列表）
+- **`Confirm-Cancel` H 键** — 不再把 `-2` 当取消静默返回，改为显示帮助后回到确认页
+- **初始化确认页 H 键** — 不再退出确认循环并重开五步向导丢失已输入数据
+- **「移除项目目录」确认框** — 改复用统一 `Confirm-YesNoMenu`，修复原手写循环不重绘选中高亮的问题
+- **顶层主菜单 ESC** — 保持当前选中项，不再把 `-1` 写入选中索引导致高亮丢失
+- **hashtable 项目条目 usageCount 写回** — `Update-ProjectUsage` 改用 `Set-ObjectProperty` 兼容 hashtable 与 PSCustomObject，避免对 hashtable 使用 `Add-Member -Force` 只创建影子属性、落盘丢失使用计数增量
+- **空 `projects` 配置重复写盘** — `Bootstrap` 改为直接检查属性存在性，避免 `Get-ObjectProperty` 经管道把 `projects: []` 展开为 `$null` 而误判缺失、每次启动重写整份 JSON
+- **写盘失败后的重试路径** — `Save-WorkingConfig` 失败时保留内存工作对象，启动失败补写/回滚直接保存该对象而非重新读取旧盘配置，避免丢失批量 usage 与 `lastLaunch`
+- **终端窗口缩放** — 方向键增量更新前校验窗口宽高，尺寸变化时退回整屏重绘
+- **权限菜单 ESC 返回项目列表** — 回滚项目使用计数后刷新 `$sortedProjects` 并重新定位当前项目索引，避免高亮/回车落到另一项目
+- **宽字符/路径显示边界** — 宽字符宽度守卫保守覆盖 >= U+1100（含 BMP emoji）并遇制表符回退；摘要长路径截断避免劈开 UTF-16 代理对
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

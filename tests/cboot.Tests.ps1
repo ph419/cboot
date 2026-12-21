@@ -1418,6 +1418,252 @@ Describe 'Start-Claude TTY 继承回归（claude --print 瞬退）' {
     }
 }
 
+Describe '性能优化：配置工作缓存与延后落盘' {
+    It 'Get-WorkingConfig 命中缓存，外部改写后按文件戳失效重载' {
+        $dir = New-TestDir 'perf-cache-1'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        Write-TestJsonFile -Path $configPath -Object @{
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 1; models = @(@{ id = 'm'; name = 'M'; usageCount = 1 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'; projects = @()
+        }
+        $c1 = Get-WorkingConfig
+        $c2 = Get-WorkingConfig
+        [object]::ReferenceEquals($c1, $c2) | Should -Be $true
+        Start-Sleep -Milliseconds 20
+        Write-TestJsonFile -Path $configPath -Object @{
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 42; models = @(@{ id = 'm'; name = 'M'; usageCount = 0 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'; projects = @()
+        }
+        $c3 = Get-WorkingConfig
+        [object]::ReferenceEquals($c1, $c3) | Should -Be $false
+        $c3.accounts[0].usageCount | Should -Be 42
+    }
+
+    It '工作缓存按动态 configPath 隔离（切换测试目录不串数据）' {
+        $dir1 = New-TestDir 'perf-cache-path1'
+        $dir2 = New-TestDir 'perf-cache-path2'
+        $CONFIG_DIR = $dir1
+        $configPath = Join-Path $dir1 'claude-config.json'
+        Write-TestJsonFile -Path $configPath -Object @{
+            accounts = @(@{ name = 'one'; configFile = 's1.json'; usageCount = 0; models = @(@{ id = 'm1'; name = 'M1'; usageCount = 0 }) })
+            defaultAccount = 'one'; defaultModel = 'm1'; defaultPermission = 'no'; projects = @()
+        }
+        (Get-WorkingConfig).accounts[0].name | Should -Be 'one'
+        $CONFIG_DIR = $dir2
+        $configPath = Join-Path $dir2 'claude-config.json'
+        Write-TestJsonFile -Path $configPath -Object @{
+            accounts = @(@{ name = 'two'; configFile = 's2.json'; usageCount = 0; models = @(@{ id = 'm2'; name = 'M2'; usageCount = 0 }) })
+            defaultAccount = 'two'; defaultModel = 'm2'; defaultPermission = 'no'; projects = @()
+        }
+        (Get-WorkingConfig).accounts[0].name | Should -Be 'two'
+    }
+
+    It 'Update-*Usage -NoSave 只改内存，Save-WorkingConfig 一次落盘三处计数' {
+        $dir = New-TestDir 'perf-batch-1'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        $projDir = Join-Path $dir 'proj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        Save-Config @{
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 0; models = @(@{ id = 'm'; name = 'M'; usageCount = 0 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'
+            projects = @(@{ path = $projDir; usageCount = 0 })
+        }
+        $before = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
+        Update-AccountUsage -AccountName 'a' -delta 1 -NoSave
+        Update-ModelUsage -AccountName 'a' -ModelId 'm' -delta 1 -NoSave
+        Update-ProjectUsage -projectPath $projDir -delta 1 -NoSave
+        [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8) | Should -Be $before
+        $disk = Get-Config
+        $disk.accounts[0].usageCount | Should -Be 0
+        $work = Get-WorkingConfig
+        $work.accounts[0].usageCount | Should -Be 1
+        $work.accounts[0].models[0].usageCount | Should -Be 1
+        $work.projects[0].usageCount | Should -Be 1
+        Save-WorkingConfig $work
+        $r = Get-Config
+        $r.accounts[0].usageCount | Should -Be 1
+        $r.accounts[0].models[0].usageCount | Should -Be 1
+        $r.projects[0].usageCount | Should -Be 1
+    }
+
+    It 'Update-ProjectUsage 对内存 hashtable 项目条目正确更新 usageCount（不产生影子属性）' {
+        $dir = New-TestDir 'perf-ht-proj'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        $projDir = Join-Path $dir 'proj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        Write-TestJsonFile -Path $configPath -Object @{ projects = @() }
+        $memCfg = @{ projects = @(@{ path = $projDir; usageCount = 0 }) }
+        Set-WorkingConfigCache -Config $memCfg
+        Update-ProjectUsage -projectPath $projDir -delta 1 -NoSave
+        $memCfg.projects[0]['usageCount'] | Should -Be 1
+        $memCfg.projects[0].usageCount | Should -Be 1
+
+        $legacyMemCfg = @{ projects = @($projDir) }
+        Set-WorkingConfigCache -Config $legacyMemCfg
+        Update-ProjectUsage -projectPath $projDir -delta 2 -NoSave
+        ($legacyMemCfg.projects[0] -is [System.Collections.IDictionary]) | Should -Be $true
+        $legacyMemCfg.projects[0]['path'] | Should -Be $projDir
+        $legacyMemCfg.projects[0]['usageCount'] | Should -Be 2
+    }
+
+    It 'Bootstrap 对已规范配置不重复写盘（启动免一次整份 JSON 序列化）' {
+        $dir = New-TestDir 'perf-boot-noop'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        $projDir = Join-Path $dir 'proj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        Write-TestJsonFile -Path $configPath -Object @{
+            configVersion = 2
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 0; models = @(@{ id = 'm'; name = 'M'; usageCount = 0 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'
+            projects = @(@{ path = $projDir; usageCount = 0 })
+        }
+        $script:LastSaveSucceeded = $false
+        $result = Bootstrap
+        $script:LastSaveSucceeded | Should -Be $false
+        $result.accounts[0].usageCount | Should -Be 0
+
+        # projects 为空数组也是合法规范配置，不应因 Get-ObjectProperty 空数组展开被误判为缺失而重写
+        $dir2 = New-TestDir 'perf-boot-noop-empty-projects'
+        $CONFIG_DIR = $dir2
+        $configPath = Join-Path $dir2 'claude-config.json'
+        Write-TestJsonFile -Path $configPath -Object @{
+            configVersion = 2
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 0; models = @(@{ id = 'm'; name = 'M'; usageCount = 0 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'
+            projects = @()
+        }
+        $script:LastSaveSucceeded = $false
+        $emptyResult = Bootstrap
+        $script:LastSaveSucceeded | Should -Be $false
+        @($emptyResult.projects).Count | Should -Be 0
+        @($emptyResult.PSObject.Properties['projects'].Value).Count | Should -Be 0
+    }
+
+    It 'Save-WorkingConfig 写盘失败时保留工作缓存对象，恢复可写后重试可落盘' {
+        $dir = New-TestDir 'perf-save-fail-retry'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        Write-TestJsonFile -Path $configPath -Object @{
+            configVersion = 2
+            accounts = @(@{ name = 'a'; configFile = 's.json'; usageCount = 0; models = @(@{ id = 'm'; name = 'M'; usageCount = 0 }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'; projects = @()
+        }
+        $cfg = Get-WorkingConfig -ForceReload
+        $cfg.accounts[0].usageCount = 9
+        Set-ItemProperty -LiteralPath $configPath -Name IsReadOnly -Value $true
+        try {
+            Save-WorkingConfig $cfg
+            $script:LastSaveSucceeded | Should -Be $false
+            (Get-WorkingConfig).accounts[0].usageCount | Should -Be 9
+            Set-ItemProperty -LiteralPath $configPath -Name IsReadOnly -Value $false
+            Save-WorkingConfig $cfg
+            $script:LastSaveSucceeded | Should -Be $true
+            (Get-Config).accounts[0].usageCount | Should -Be 9
+        } finally {
+            Set-ItemProperty -LiteralPath $configPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'Bootstrap 对缺失 usageCount 的旧账号配置补全并写盘' {
+        $dir = New-TestDir 'perf-boot-fix'
+        $CONFIG_DIR = $dir
+        $configPath = Join-Path $dir 'claude-config.json'
+        $projDir = Join-Path $dir 'proj'
+        New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+        Write-TestJsonFile -Path $configPath -Object @{
+            configVersion = 2
+            accounts = @(@{ name = 'a'; configFile = 's.json'; models = @(@{ id = 'm'; name = 'M' }) })
+            defaultAccount = 'a'; defaultModel = 'm'; defaultPermission = 'no'
+            projects = @($projDir)
+        }
+        $script:LastSaveSucceeded = $false
+        $result = Bootstrap
+        $script:LastSaveSucceeded | Should -Be $true
+        $result.accounts[0].usageCount | Should -Be 0
+        (Get-Config).projects[0].usageCount | Should -Be 0
+    }
+
+    It 'Write-EffectiveSettingsFile 仍会清理超过 24 小时的同目录残留 settings' {
+        $dir = New-TestDir 'perf-eff-clean'
+        $CONFIG_DIR = $dir
+        $null = New-BaseAccountSettings -Dir $dir -FileName 'settings-account-clean.json'
+        $m = [pscustomobject]@{ id = 'clean-m'; name = 'clean-m'; contextWindow = '1M'; usageCount = 0 }
+        $acc = [pscustomobject]@{ name = 'clean-a'; configFile = 'settings-account-clean.json'; models = @($m) }
+        $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'cboot'
+        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        $oldFile = Join-Path $tempDir ("settings-stale-" + [guid]::NewGuid().ToString('N') + '.json')
+        Set-Content -LiteralPath $oldFile -Value '{}' -Encoding UTF8
+        [System.IO.File]::SetLastWriteTimeUtc($oldFile, [DateTime]::UtcNow.AddHours(-25))
+        $newFile = $null
+        try {
+            $newFile = Write-EffectiveSettingsFile -Account $acc -Model $m
+            (Test-Path -LiteralPath $newFile -PathType Leaf) | Should -Be $true
+            (Test-Path -LiteralPath $oldFile) | Should -Be $false
+            $parsed = [System.IO.File]::ReadAllText($newFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            $parsed.env.CLAUDE_PROFILE | Should -Be 'clean-a/clean-m'
+        } finally {
+            if ($oldFile -and (Test-Path -LiteralPath $oldFile)) { Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue }
+            if ($newFile -and (Test-Path -LiteralPath $newFile)) { Remove-Item -LiteralPath $newFile -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
+Describe '性能优化：屏幕行模型与增量状态' {
+    It 'ConvertTo-ScreenLine 归一化字符串/单行颜色/多段摘要并生成 ANSI 前缀' {
+        $plain = ConvertTo-ScreenLine -Line 'hello'
+        $plain.Parts.Count | Should -Be 1
+        $plain.Text | Should -Be 'hello'
+        $plain.Parts[0].Fg | Should -Be 'White'
+        $colored = ConvertTo-ScreenLine -Line @{ Text = 'x'; Fg = 'Green'; Bg = 'Black' }
+        $colored.Parts[0].FgColor | Should -Be ([ConsoleColor]::Green)
+        $colored.Parts[0].BgColor | Should -Be ([ConsoleColor]::Black)
+        $colored.Parts[0].Ansi.Contains([char]27) | Should -Be $true
+        $colored.Parts[0].Ansi | Should -Match ';92'
+        $colored.Parts[0].Ansi | Should -Match ';40'
+        $multi = ConvertTo-ScreenLine -Line @{ Parts = @(
+            @{ Text = '  账号: '; Fg = 'Gray' },
+            @{ Text = 'acc'; Fg = 'Cyan' }
+        ) }
+        $multi.Parts.Count | Should -Be 2
+        $multi.Text | Should -Be '  账号: acc'
+    }
+
+    It '无活动屏幕状态时 Update-ScreenSelection 安全返回 false（回退旧渲染路径）' {
+        $saved = $script:ScreenState
+        try {
+            $script:ScreenState = $null
+            (Update-ScreenSelection -OldIndex 0 -NewIndex 1) | Should -Be $false
+        } finally {
+            $script:ScreenState = $saved
+        }
+    }
+
+    It 'Get-SelectionSummaryLines 生成摘要行并截断超长项目路径' {
+        $longPath = Join-Path $TestDrive ('p' * 60)
+        $lines = Get-SelectionSummaryLines -accountName 'acc' -modelName 'm1' -projectPath $longPath
+        ($lines -is [System.Array]) | Should -Be $true
+        ($lines.Count -ge 5) | Should -Be $true
+        $projLine = $lines | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('Parts') -and $_.Parts[0].Text -eq '  项目: ' } | Select-Object -First 1
+        $projLine | Should -Not -BeNullOrEmpty
+        $projLine.Parts[1].Text.Length | Should -Be 50
+        $projLine.Parts[1].Text.StartsWith('...') | Should -Be $true
+        $lines[$lines.Count - 1] | Should -Be ''
+
+        # 长路径含代理对（emoji）时截断不得劈开 UTF-16 代理对
+        $emoji = [char]::ConvertFromUtf32(0x1F600)
+        $emojiPath = ('x' * 3) + $emoji + ('y' * 46)
+        $emojiLines = Get-SelectionSummaryLines -projectPath $emojiPath
+        $emojiLine = $emojiLines | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('Parts') -and $_.Parts[0].Text -eq '  项目: ' } | Select-Object -First 1
+        $emojiText = $emojiLine.Parts[1].Text
+        $emojiText.StartsWith('...yyy') | Should -Be $true
+        $emojiText.Length | Should -Be 49
+    }
+}
+
 Describe '测试卫生守卫' {
     # 2026-10-28 事故：测试硬编码盘符路径在本机恰好存在、CI runner 上不存在，
     # 被 Get-SortedProjects 的无效目录清理逻辑清除后返回空数组，本地绿 CI 红。

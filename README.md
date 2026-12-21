@@ -1,6 +1,6 @@
 # cboot
 
-[![Version](https://img.shields.io/badge/version-1.1.0-blue)](https://github.com/ph419/cboot) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Version](https://img.shields.io/badge/version-1.1.1-blue)](https://github.com/ph419/cboot) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 一个 PowerShell 版 Claude Code 交互式启动器，支持多账号管理、账号内多模型切换、项目管理、权限控制和智能排序。
 
@@ -18,7 +18,7 @@
 - **环境体检** — claude 版本比较、settings 废弃键扫描、登录状态检测
 - **使用统计** — 记录账号、模型和项目的使用频率，常用项自动排到前面
 - **配置修复** — 自动检测配置缺失并提供逐项修复或重新初始化
-- **单元测试** — Pester 测试套件（84 用例，pwsh + Windows PowerShell 5.1 双运行时）+ GitHub Actions 守卫（BOM / 双运行时 AST 解析 / 双运行时测试）
+- **单元测试** — Pester 测试套件（95 用例，pwsh + Windows PowerShell 5.1 双运行时）+ GitHub Actions 守卫（BOM / 双运行时 AST 解析 / 双运行时测试）
 
 ## 快速开始
 
@@ -308,6 +308,12 @@ cboot/
 ```
 
 ## Changelog
+
+### v1.1.1 (2026-12-21)
+
+- **性能优化**：配置读写改用工作缓存并在启动时合并单次落盘（`Bootstrap` 无变更不写盘）；`Format-Json` 由 O(n²) 改为线性（大配置约 25x）；新增 ANSI 整屏批量绘制 + 方向键两行增量重绘（稳态约 0.18–0.25ms/次，约 60×；原约 12.5ms/次）；目录/文件检查改用 .NET API；effective settings 压缩写出并精简清理
+- **修复**：主菜单/四级选择循环与「移除项目目录」的 H 键索引污染（`-2` 写回选中索引）、`Confirm-Cancel` 与初始化确认页的 H 键行为、顶层菜单 ESC 保持选中项、「移除项目目录」确认框高亮不重绘
+- **测试**：84 → 95 用例（工作缓存失效/隔离、批量落盘、Bootstrap 无变更不写盘、临时文件清理、屏幕行模型）。详见 CHANGELOG.md
 
 ### v1.1.0 (2026-12-16)
 
